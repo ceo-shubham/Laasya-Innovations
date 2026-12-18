@@ -1,0 +1,1576 @@
+import { Router } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import QRCode from 'qrcode';
+import { currentMonthISO, hashPassword, normalizeLoginId, todayISO } from '../db.js';
+import {
+  buildStudentProgressReport,
+  computeGrade,
+  createAlert,
+  recordWhatsApp,
+  requireRole,
+  sendResendEmail,
+  uid,
+  type AuthedRequest,
+} from '../helpers.js';
+import { authorizeB2, uploadToB2 } from '../../shared/b2.js';
+
+export function createManageRouter(db: DatabaseSync): Router {
+  const router = Router();
+  router.use(requireRole(['owner', 'teacher']));
+
+  // Admin/Teacher Notifications (Student Forgot Password OTPs)
+  router.get('/notifications', (_req, res) => {
+    const nowIso = new Date().toISOString();
+    const studentOtps = db
+      .prepare(
+        `SELECT id, target_name as studentName, target_mobile as mobile, target_email as email,
+                otp_code as otpCode, delivered_to as deliveredTo, expires_at as expiresAt, created_at as createdAt
+         FROM password_reset_otps
+         WHERE role = 'student' AND used = 0 AND expires_at > ?
+         ORDER BY created_at DESC`
+      )
+      .all(nowIso);
+
+    res.json({ studentOtps });
+  });
+
+  // 1. Dashboard Overview
+  router.get('/dashboard', (_req, res) => {
+    const today = todayISO();
+    const month = currentMonthISO();
+    const dayName = new Date(today + 'T00:00:00Z').toLocaleDateString('en-US', {
+      weekday: 'long',
+      timeZone: 'UTC',
+    });
+
+    const batches = db
+      .prepare(
+        `SELECT b.*, t.name as teacher_name,
+                (SELECT COUNT(*) FROM student_batches sb WHERE sb.batch_id = b.id) as enrolled_count
+         FROM batches b
+         LEFT JOIN teachers t ON t.id = b.teacher_id
+         WHERE b.status = 'Active'
+         ORDER BY b.start_time ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const todayClasses = batches.map((b) => {
+      const att = db
+        .prepare(
+          `SELECT status, COUNT(*) as cnt FROM attendance_records
+           WHERE batch_id = ? AND date = ? GROUP BY status`
+        )
+        .all(b.id as string, today) as Array<{ status: string; cnt: number }>;
+      const activeQr = db
+        .prepare(`SELECT id, session_code, started_at FROM qr_sessions WHERE batch_id = ? AND date = ? AND status = 'active'`)
+        .get(b.id as string, today) as { id: string; session_code: string; started_at: string } | undefined;
+
+      return {
+        id: b.id,
+        code: b.code,
+        name: b.name,
+        courses: JSON.parse(b.courses_json as string),
+        teacherName: b.teacher_name,
+        startTime: b.start_time,
+        endTime: b.end_time,
+        room: b.room,
+        enrolledCount: b.enrolled_count,
+        presentCount: att.find((a) => a.status === 'present')?.cnt ?? 0,
+        lateCount: att.find((a) => a.status === 'late')?.cnt ?? 0,
+        absentCount: att.find((a) => a.status === 'absent')?.cnt ?? 0,
+        activeQr: activeQr || null,
+      };
+    });
+
+    const absentToday = db
+      .prepare(
+        `SELECT ar.id, ar.batch_id, b.name as batch_name, s.id as student_id, s.roll_no, s.name as student_name,
+                s.parent_name, s.parent_phone, ar.marked_at
+         FROM attendance_records ar
+         JOIN students s ON s.id = ar.student_id
+         JOIN batches b ON b.id = ar.batch_id
+         WHERE ar.date = ? AND ar.status = 'absent'
+         ORDER BY ar.marked_at DESC`
+      )
+      .all(today);
+
+    const feesCollectedRow = db
+      .prepare(
+        `SELECT COALESCE(SUM(amount), 0) as total
+         FROM fee_invoices
+         WHERE status = 'paid' AND (month = ? OR verified_at LIKE ?)`
+      )
+      .get(month, `${month}%`) as { total: number };
+
+    const pendingFeesCountRow = db
+      .prepare(`SELECT COUNT(*) as cnt FROM fee_invoices WHERE status = 'pending_verification'`)
+      .get() as { cnt: number };
+
+    const dueFeesRow = db
+      .prepare(`SELECT COALESCE(SUM(amount), 0) as total, COUNT(*) as cnt FROM fee_invoices WHERE status = 'due'`)
+      .get() as { total: number; cnt: number };
+
+    const pendingPayments = db
+      .prepare(
+        `SELECT fi.*, s.name as student_name, s.roll_no, s.parent_name, b.name as batch_name
+         FROM fee_invoices fi
+         JOIN students s ON s.id = fi.student_id
+         JOIN batches b ON b.id = fi.batch_id
+         WHERE fi.status = 'pending_verification'
+         ORDER BY fi.paid_at DESC`
+      )
+      .all();
+
+    const newEnquiries = db
+      .prepare(`SELECT * FROM enquiries WHERE status IN ('New', 'Demo Booked') ORDER BY created_at DESC LIMIT 5`)
+      .all() as Array<Record<string, unknown>>;
+
+    const draftTests = db
+      .prepare(`SELECT t.*, b.name as batch_name FROM tests t JOIN batches b ON b.id = t.batch_id WHERE t.status = 'draft'`)
+      .all();
+
+    const totalStudents = (db.prepare(`SELECT COUNT(*) as cnt FROM students WHERE status = 'Active'`).get() as { cnt: number }).cnt;
+
+    res.json({
+      today,
+      dayName,
+      isSundayClosed: dayName === 'Sunday',
+      metrics: {
+        totalStudents,
+        activeBatches: batches.length,
+        feesCollectedMonth: feesCollectedRow.total,
+        pendingVerificationCount: pendingFeesCountRow.cnt,
+        dueFeesTotal: dueFeesRow.total,
+        dueFeesCount: dueFeesRow.cnt,
+        absentTodayCount: absentToday.length,
+      },
+      todayClasses,
+      absentToday,
+      pendingPayments,
+      newEnquiries: newEnquiries.map((e) => ({ ...e, courses: JSON.parse(e.courses_json as string) })),
+      draftTests,
+    });
+  });
+
+  // 2. Attendance & Live QR
+  router.get('/attendance', async (req, res) => {
+    const date = (req.query.date as string) || todayISO();
+    const batchId = (req.query.batchId as string) || '';
+
+    const batches = db
+      .prepare(
+        `SELECT b.id, b.code, b.name, b.start_time, b.end_time, b.room, t.name as teacher_name,
+                (SELECT COUNT(*) FROM student_batches sb WHERE sb.batch_id = b.id) as enrolled_count
+         FROM batches b
+         LEFT JOIN teachers t ON t.id = b.teacher_id
+         WHERE b.status = 'Active'
+         ORDER BY b.start_time ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const activeSessionsRaw = db
+      .prepare(
+        `SELECT q.*, b.name as batch_name, b.code as batch_code
+         FROM qr_sessions q
+         JOIN batches b ON b.id = q.batch_id
+         WHERE q.date = ? AND q.status = 'active'`
+      )
+      .all(date) as Array<Record<string, unknown>>;
+
+    const activeSessions = await Promise.all(
+      activeSessionsRaw.map(async (s) => {
+        const scannedStudents = db
+          .prepare(
+            `SELECT ar.student_id, st.name, st.roll_no, ar.marked_at, ar.distance_m, ar.source
+             FROM attendance_records ar
+             JOIN students st ON st.id = ar.student_id
+             WHERE ar.batch_id = ? AND ar.date = ? AND ar.status IN ('present', 'late')
+             ORDER BY ar.marked_at DESC`
+          )
+          .all(s.batch_id as string, date);
+        const totalInBatch = (
+          db.prepare(`SELECT COUNT(*) as cnt FROM student_batches WHERE batch_id = ?`).get(s.batch_id as string) as { cnt: number }
+        ).cnt;
+
+        const payload = JSON.stringify({
+          type: 'LAASYA_QR_ATTENDANCE',
+          sessionId: s.id,
+          code: s.session_code,
+          batchId: s.batch_id,
+          date: s.date,
+        });
+        const qrSvg = await QRCode.toString(payload, { type: 'svg', margin: 1, width: 200 });
+
+        return {
+          ...s,
+          qrSvg,
+          scannedCount: scannedStudents.length,
+          totalInBatch,
+          scannedStudents,
+        };
+      })
+    );
+
+    const registerQuery = batchId
+      ? `SELECT sb.batch_id, b.name as batch_name, s.id as student_id, s.roll_no, s.name as student_name, s.parent_phone,
+                ar.status, ar.source, ar.distance_m, ar.marked_at
+         FROM student_batches sb
+         JOIN students s ON s.id = sb.student_id
+         JOIN batches b ON b.id = sb.batch_id
+         LEFT JOIN attendance_records ar ON ar.student_id = s.id AND ar.batch_id = sb.batch_id AND ar.date = ?
+         WHERE sb.batch_id = ?
+         ORDER BY s.roll_no ASC`
+      : `SELECT sb.batch_id, b.name as batch_name, s.id as student_id, s.roll_no, s.name as student_name, s.parent_phone,
+                ar.status, ar.source, ar.distance_m, ar.marked_at
+         FROM student_batches sb
+         JOIN students s ON s.id = sb.student_id
+         JOIN batches b ON b.id = sb.batch_id
+         LEFT JOIN attendance_records ar ON ar.student_id = s.id AND ar.batch_id = sb.batch_id AND ar.date = ?
+         ORDER BY b.start_time ASC, s.roll_no ASC`;
+
+    const register = batchId
+      ? db.prepare(registerQuery).all(date, batchId)
+      : db.prepare(registerQuery).all(date);
+
+    res.json({ date, batches, activeSessions, register });
+  });
+
+  router.post('/attendance/qr/start', (req, res) => {
+    const { batchId } = req.body ?? {};
+    const date = (req.body?.date as string) || todayISO();
+    if (!batchId) {
+      res.status(400).json({ error: 'batchId is required' });
+      return;
+    }
+    const existing = db
+      .prepare(`SELECT id FROM qr_sessions WHERE batch_id = ? AND date = ? AND status = 'active'`)
+      .get(batchId, date) as { id: string } | undefined;
+    if (existing) {
+      res.json({ sessionId: existing.id, alreadyActive: true });
+      return;
+    }
+    const settings = db
+      .prepare(`SELECT campus_lat, campus_lng, geofence_radius_m FROM institute_settings WHERE id = 1`)
+      .get() as { campus_lat: number; campus_lng: number; geofence_radius_m: number };
+
+    const id = uid('qr');
+    const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+    db.prepare(
+      `INSERT INTO qr_sessions (id, batch_id, session_code, date, status, campus_lat, campus_lng, radius_m, started_at)
+       VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)`
+    ).run(id, batchId, code, date, settings.campus_lat, settings.campus_lng, settings.geofence_radius_m, new Date().toISOString());
+
+    res.status(201).json({ sessionId: id, sessionCode: code });
+  });
+
+  router.post('/attendance/qr/:sessionId/simulate', (req, res) => {
+    const { sessionId } = req.params;
+    const session = db
+      .prepare(`SELECT q.*, b.name as batch_name FROM qr_sessions q JOIN batches b ON b.id = q.batch_id WHERE q.id = ?`)
+      .get(sessionId) as
+      | { id: string; batch_id: string; batch_name: string; date: string; status: string }
+      | undefined;
+
+    if (!session || session.status !== 'active') {
+      res.status(404).json({ error: 'Active QR session not found' });
+      return;
+    }
+
+    const unscanned = db
+      .prepare(
+        `SELECT s.id, s.name, s.parent_name, s.parent_phone
+         FROM student_batches sb
+         JOIN students s ON s.id = sb.student_id
+         WHERE sb.batch_id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM attendance_records ar
+             WHERE ar.batch_id = sb.batch_id AND ar.student_id = s.id AND ar.date = ?
+           )
+         ORDER BY s.roll_no ASC`
+      )
+      .all(session.batch_id, session.date) as Array<{
+      id: string;
+      name: string;
+      parent_name: string;
+      parent_phone: string;
+    }>;
+
+    // Simulate up to 2 students scanning per click so the user sees the live count increment smoothly
+    const toScan = unscanned.slice(0, Math.min(2, unscanned.length));
+    const now = new Date().toISOString();
+    for (let i = 0; i < toScan.length; i++) {
+      const st = toScan[i];
+      const dist = 14 + i * 9;
+      db.prepare(
+        `INSERT INTO attendance_records (id, batch_id, student_id, date, status, source, qr_session_id, distance_m, marked_at)
+         VALUES (?, ?, ?, ?, 'present', 'qr', ?, ?, ?)`
+      ).run(uid('att'), session.batch_id, st.id, session.date, session.id, dist, now);
+
+      createAlert(
+        db,
+        st.id,
+        'attendance',
+        `Checked In: ${session.batch_name}`,
+        `${st.name} scanned campus QR (${dist}m from campus) for ${session.batch_name}.`
+      );
+      recordWhatsApp(
+        db,
+        `${st.parent_name} (Parent of ${st.name})`,
+        st.parent_phone,
+        'attendance_checkin',
+        `Laasya Innovations: ${st.name} checked in for ${session.batch_name} via Campus QR.`
+      );
+    }
+
+    res.json({
+      simulatedCount: toScan.length,
+      remainingUnscanned: unscanned.length - toScan.length,
+    });
+  });
+
+  router.post('/attendance/qr/:sessionId/close', (req, res) => {
+    const { sessionId } = req.params;
+    const session = db
+      .prepare(`SELECT q.*, b.name as batch_name FROM qr_sessions q JOIN batches b ON b.id = q.batch_id WHERE q.id = ?`)
+      .get(sessionId) as
+      | { id: string; batch_id: string; batch_name: string; date: string; status: string }
+      | undefined;
+
+    if (!session || session.status !== 'active') {
+      res.status(404).json({ error: 'Active QR session not found' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE id = ?`).run(now, session.id);
+
+    const missing = db
+      .prepare(
+        `SELECT s.id, s.name, s.parent_name, s.parent_phone
+         FROM student_batches sb
+         JOIN students s ON s.id = sb.student_id
+         WHERE sb.batch_id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM attendance_records ar
+             WHERE ar.batch_id = sb.batch_id AND ar.student_id = s.id AND ar.date = ?
+           )`
+      )
+      .all(session.batch_id, session.date) as Array<{
+      id: string;
+      name: string;
+      parent_name: string;
+      parent_phone: string;
+    }>;
+
+    for (const st of missing) {
+      db.prepare(
+        `INSERT INTO attendance_records (id, batch_id, student_id, date, status, source, qr_session_id, distance_m, marked_at)
+         VALUES (?, ?, ?, ?, 'absent', 'auto_absent', ?, NULL, ?)`
+      ).run(uid('att'), session.batch_id, st.id, session.date, session.id, now);
+
+      createAlert(
+        db,
+        st.id,
+        'attendance',
+        `Absent Alert: ${session.batch_name}`,
+        `${st.name} was marked absent for ${session.batch_name} on ${session.date}.`
+      );
+      recordWhatsApp(
+        db,
+        `${st.parent_name} (Parent of ${st.name})`,
+        st.parent_phone,
+        'attendance_absent',
+        `Laasya Innovations: ${st.name} was marked ABSENT for ${session.batch_name} on ${session.date}. Please call +91 98856 46700 if informed.`
+      );
+    }
+
+    res.json({ closed: true, markedAbsentCount: missing.length });
+  });
+
+  router.post('/attendance/manual', (req, res) => {
+    const { batchId, studentId, date, status } = req.body ?? {};
+    if (!batchId || !studentId || !date || !['present', 'absent', 'late'].includes(status)) {
+      res.status(400).json({ error: 'Invalid attendance payload' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const existing = db
+      .prepare(`SELECT id FROM attendance_records WHERE batch_id = ? AND student_id = ? AND date = ?`)
+      .get(batchId, studentId, date) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare(`UPDATE attendance_records SET status = ?, source = 'manual', marked_at = ? WHERE id = ?`).run(
+        status,
+        now,
+        existing.id
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO attendance_records (id, batch_id, student_id, date, status, source, qr_session_id, distance_m, marked_at)
+         VALUES (?, ?, ?, ?, ?, 'manual', NULL, NULL, ?)`
+      ).run(uid('att'), batchId, studentId, date, status, now);
+    }
+    res.json({ ok: true });
+  });
+
+  // 3. Batches
+  router.get('/batches', (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT b.*, t.name as teacher_name,
+                (SELECT COUNT(*) FROM student_batches sb WHERE sb.batch_id = b.id) as enrolled_count
+         FROM batches b
+         LEFT JOIN teachers t ON t.id = b.teacher_id
+         ORDER BY b.start_time ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    const teachers = db.prepare(`SELECT id, name, specialization FROM teachers ORDER BY name ASC`).all();
+    res.json({
+      batches: rows.map((b) => ({ ...b, courses: JSON.parse(b.courses_json as string) })),
+      teachers,
+    });
+  });
+
+  router.post('/batches', (req, res) => {
+    const { code, name, courses, teacherId, days, startTime, endTime, room, monthlyFee, capacity } = req.body ?? {};
+    if (!code || !name || !Array.isArray(courses) || courses.length === 0) {
+      res.status(400).json({ error: 'Batch code, name, and courses are required' });
+      return;
+    }
+    const id = uid('bat');
+    db.prepare(
+      `INSERT INTO batches (id, code, name, courses_json, teacher_id, days, start_time, end_time, room, monthly_fee, capacity, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active')`
+    ).run(
+      id,
+      String(code).trim(),
+      String(name).trim(),
+      JSON.stringify(courses),
+      teacherId || null,
+      days || 'Mon - Sat',
+      startTime || '09:00',
+      endTime || '10:30',
+      room || 'Lab 1',
+      Number(monthlyFee) || 3000,
+      Number(capacity) || 24
+    );
+    res.status(201).json({ id });
+  });
+
+  router.put('/batches/:id', (req, res) => {
+    const { code, name, courses, teacherId, days, startTime, endTime, room, monthlyFee, capacity, status } = req.body ?? {};
+    db.prepare(
+      `UPDATE batches
+       SET code = ?, name = ?, courses_json = ?, teacher_id = ?, days = ?, start_time = ?, end_time = ?,
+           room = ?, monthly_fee = ?, capacity = ?, status = ?
+       WHERE id = ?`
+    ).run(
+      code,
+      name,
+      JSON.stringify(courses || []),
+      teacherId || null,
+      days || 'Mon - Sat',
+      startTime || '09:00',
+      endTime || '10:30',
+      room || 'Lab 1',
+      Number(monthlyFee) || 3000,
+      Number(capacity) || 24,
+      status || 'Active',
+      req.params.id
+    );
+    res.json({ ok: true });
+  });
+
+  router.delete('/batches/:id', (req, res) => {
+    db.prepare(`DELETE FROM batches WHERE id = ?`).run(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // 4. Students (Owner & Teacher directory only)
+  router.get('/students', (_req, res) => {
+    const nowIso = new Date().toISOString();
+    const students = db.prepare(`SELECT * FROM students ORDER BY roll_no ASC`).all() as Array<Record<string, unknown>>;
+    const enrollments = db
+      .prepare(
+        `SELECT sb.student_id, b.id as batch_id, b.code, b.name, b.courses_json
+         FROM student_batches sb
+         JOIN batches b ON b.id = sb.batch_id`
+      )
+      .all() as Array<{ student_id: string; batch_id: string; code: string; name: string; courses_json: string }>;
+
+    const batches = db.prepare(`SELECT id, code, name, monthly_fee FROM batches WHERE status = 'Active' ORDER BY start_time ASC`).all();
+
+    res.json({
+      students: students.map((s) => {
+        const myBatches = enrollments.filter((e) => e.student_id === s.id);
+        const att = db
+          .prepare(`SELECT status FROM attendance_records WHERE student_id = ?`)
+          .all(s.id as string) as Array<{ status: string }>;
+        const present = att.filter((a) => a.status === 'present' || a.status === 'late').length;
+        const attPct = att.length > 0 ? Math.round((present / att.length) * 100) : 100;
+        const dueAmount = (
+          db
+            .prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM fee_invoices WHERE student_id = ? AND status IN ('due', 'rejected')`)
+            .get(s.id as string) as { total: number }
+        ).total;
+
+        const userRow = db
+          .prepare(`SELECT id, login_id, must_change_password FROM users WHERE linked_student_id = ? AND role = 'student'`)
+          .get(s.id as string) as { id: string; login_id: string; must_change_password: number } | undefined;
+
+        const activeOtp = userRow
+          ? (db
+              .prepare(
+                `SELECT otp_code as otpCode, delivered_to as deliveredTo, expires_at as expiresAt, created_at as createdAt
+                 FROM password_reset_otps
+                 WHERE user_id = ? AND used = 0 AND expires_at > ?
+                 ORDER BY created_at DESC LIMIT 1`
+              )
+              .get(userRow.id, nowIso) as
+              | { otpCode: string; deliveredTo: string; expiresAt: string; createdAt: string }
+              | undefined)
+          : undefined;
+
+        return {
+          ...s,
+          loginId: userRow?.login_id || normalizeLoginId(String(s.phone || '')),
+          mustChangePassword: Boolean(userRow?.must_change_password),
+          activeOtp: activeOtp || null,
+          batches: myBatches.map((b) => ({
+            id: b.batch_id,
+            code: b.code,
+            name: b.name,
+            courses: JSON.parse(b.courses_json),
+          })),
+          attendancePercentage: attPct,
+          dueAmount,
+        };
+      }),
+      batches,
+    });
+  });
+
+  router.post('/students', (req, res) => {
+    const {
+      name,
+      phone,
+      email,
+      initialPassword,
+      parentName,
+      parentPhone,
+      parentEmail,
+      batchIds,
+      generateInvoice,
+    } = req.body ?? {};
+    if (!name || !phone || !parentName || !parentPhone) {
+      res.status(400).json({ error: 'Student name, mobile number, parent name, and parent phone are required.' });
+      return;
+    }
+
+    const loginId = normalizeLoginId(String(phone));
+    if (!loginId) {
+      res.status(400).json({ error: 'Valid student mobile number is required as Login ID.' });
+      return;
+    }
+    const existingUser = db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).get(loginId);
+    if (existingUser) {
+      res.status(409).json({ error: `A student/user with mobile Login ID "${loginId}" already exists.` });
+      return;
+    }
+
+    const count = (db.prepare(`SELECT COUNT(*) as cnt FROM students`).get() as { cnt: number }).cnt;
+    const rollNo = `LI-2026-${String(count + 1).padStart(3, '0')}`;
+    const id = uid('stu');
+    const studentEmail = String(email || '').trim().toLowerCase();
+    const pEmail = String(parentEmail || '').trim().toLowerCase();
+    const today = todayISO();
+    const assignedPass = String(initialPassword || '').trim() || 'laasya123';
+
+    db.prepare(
+      `INSERT INTO students (id, roll_no, name, phone, email, join_date, status, parent_name, parent_phone, parent_email)
+       VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)`
+    ).run(id, rollNo, String(name).trim(), String(phone).trim(), studentEmail, today, String(parentName).trim(), String(parentPhone).trim(), pEmail);
+
+    const selectedBatches = Array.isArray(batchIds) ? batchIds : [];
+    for (const bid of selectedBatches) {
+      db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).run(id, String(bid));
+      if (generateInvoice) {
+        const b = db.prepare(`SELECT id, name, monthly_fee FROM batches WHERE id = ?`).get(String(bid)) as
+          | { id: string; name: string; monthly_fee: number }
+          | undefined;
+        if (b) {
+          const invId = uid('inv');
+          const month = currentMonthISO();
+          db.prepare(
+            `INSERT INTO fee_invoices (id, student_id, batch_id, title, month, amount, due_date, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'due')`
+          ).run(invId, id, b.id, `Tuition Fee - ${b.name}`, month, b.monthly_fee, `${month}-20`);
+        }
+      }
+    }
+
+    // Create student login with mobile number as unique ID and forced password change on first login
+    db.prepare(
+      `INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
+       VALUES (?, ?, ?, ?, 1, 'student', ?, ?, ?)`
+    ).run(uid('u'), loginId, studentEmail, hashPassword(assignedPass), String(name).trim(), String(phone).trim(), id);
+
+    res.status(201).json({ id, rollNo, loginId });
+  });
+
+  router.put('/students/:id', (req, res) => {
+    const { name, phone, email, parentName, parentPhone, parentEmail, status, batchIds } = req.body ?? {};
+    const stuId = String(req.params.id);
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanPhone = String(phone || '').trim();
+    const loginId = normalizeLoginId(cleanPhone);
+
+    db.prepare(
+      `UPDATE students SET name = ?, phone = ?, email = ?, parent_name = ?, parent_phone = ?, parent_email = ?, status = ?
+       WHERE id = ?`
+    ).run(
+      String(name || '').trim(),
+      cleanPhone,
+      cleanEmail,
+      String(parentName || '').trim(),
+      String(parentPhone || '').trim(),
+      String(parentEmail || '').trim().toLowerCase(),
+      String(status || 'Active'),
+      stuId
+    );
+
+    if (loginId) {
+      db.prepare(
+        `UPDATE users SET login_id = ?, email = ?, name = ?, phone = ? WHERE linked_student_id = ? AND role = 'student'`
+      ).run(loginId, cleanEmail, String(name || '').trim(), cleanPhone, stuId);
+    }
+
+    if (Array.isArray(batchIds)) {
+      db.prepare(`DELETE FROM student_batches WHERE student_id = ?`).run(stuId);
+      for (const bid of batchIds) {
+        db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).run(stuId, String(bid));
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/students/:id/reset-password', (req, res) => {
+    const stuId = String(req.params.id);
+    const tempPassword = String(req.body?.tempPassword || '').trim() || 'Temp@1234';
+    const allowNewPassword = req.body?.requireChange !== false;
+
+    const userRow = db
+      .prepare(`SELECT id, login_id, name FROM users WHERE linked_student_id = ? AND role = 'student'`)
+      .get(stuId) as { id: string; login_id: string; name: string } | undefined;
+
+    if (!userRow) {
+      res.status(404).json({ error: 'Student login account not found.' });
+      return;
+    }
+
+    db.prepare(`UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?`).run(
+      hashPassword(tempPassword),
+      allowNewPassword ? 1 : 0,
+      userRow.id
+    );
+    db.prepare(`UPDATE password_reset_otps SET used = 1 WHERE user_id = ? AND used = 0`).run(userRow.id);
+
+    res.json({
+      ok: true,
+      loginId: userRow.login_id,
+      tempPassword,
+      mustChangePassword: allowNewPassword,
+    });
+  });
+
+  // 5. Fees & Verification Queue + Audit Log
+  router.get('/fees', (_req, res) => {
+    const invoices = db
+      .prepare(
+        `SELECT fi.*, s.name as student_name, s.roll_no, s.parent_name, s.parent_phone, b.name as batch_name
+         FROM fee_invoices fi
+         JOIN students s ON s.id = fi.student_id
+         JOIN batches b ON b.id = fi.batch_id
+         ORDER BY
+           CASE fi.status WHEN 'pending_verification' THEN 0 WHEN 'due' THEN 1 WHEN 'rejected' THEN 2 ELSE 3 END,
+           fi.due_date DESC`
+      )
+      .all();
+
+    const auditLogs = db
+      .prepare(
+        `SELECT fal.*, fi.title as invoice_title, s.name as student_name, fi.amount
+         FROM fee_audit_logs fal
+         JOIN fee_invoices fi ON fi.id = fal.invoice_id
+         JOIN students s ON s.id = fi.student_id
+         ORDER BY fal.created_at DESC
+         LIMIT 50`
+      )
+      .all();
+
+    const students = db.prepare(`SELECT id, roll_no, name FROM students ORDER BY roll_no ASC`).all();
+    const batches = db.prepare(`SELECT id, name, monthly_fee FROM batches ORDER BY start_time ASC`).all();
+
+    res.json({ invoices, auditLogs, students, batches });
+  });
+
+  router.post('/fees', (req: AuthedRequest, res) => {
+    const { studentId, batchId, title, amount, dueDate, month } = req.body ?? {};
+    if (!studentId || !batchId || !amount) {
+      res.status(400).json({ error: 'studentId, batchId, and amount are required' });
+      return;
+    }
+    const id = uid('inv');
+    const m = month || currentMonthISO();
+    const dDate = dueDate || `${m}-20`;
+    db.prepare(
+      `INSERT INTO fee_invoices (id, student_id, batch_id, title, month, amount, due_date, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'due')`
+    ).run(id, studentId, batchId, title || 'Monthly Tuition Fee', m, Number(amount), dDate);
+
+    db.prepare(
+      `INSERT INTO fee_audit_logs (id, invoice_id, action, previous_status, new_status, actor_name, actor_role, utr, note, created_at)
+       VALUES (?, ?, 'created_invoice', NULL, 'due', ?, 'owner', NULL, ?, ?)`
+    ).run(uid('aud'), id, req.user?.name || 'Owner', `Created invoice Rs. ${amount}`, new Date().toISOString());
+
+    res.status(201).json({ id });
+  });
+
+  router.post('/fees/:id/verify', (req: AuthedRequest, res) => {
+    const inv = db
+      .prepare(
+        `SELECT fi.*, s.name as student_name, s.parent_name, s.parent_phone
+         FROM fee_invoices fi JOIN students s ON s.id = fi.student_id WHERE fi.id = ?`
+      )
+      .get(String(req.params.id)) as
+      | {
+          id: string;
+          student_id: string;
+          student_name: string;
+          parent_name: string;
+          parent_phone: string;
+          amount: number;
+          status: string;
+          utr: string | null;
+          receipt_no: string | null;
+          payment_method: string | null;
+        }
+      | undefined;
+    if (!inv) {
+      res.status(404).json({ error: 'Invoice not found' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const receiptNo = inv.receipt_no || `RCPT-2026-${Math.floor(1100 + Math.random() * 8800)}`;
+    const actorName = req.user?.name || 'Owner';
+
+    db.prepare(
+      `UPDATE fee_invoices
+       SET status = 'paid', verified_at = ?, verified_by = ?, receipt_no = ?, rejection_reason = NULL,
+           payment_method = COALESCE(payment_method, 'UPI')
+       WHERE id = ?`
+    ).run(now, actorName, receiptNo, inv.id);
+
+    db.prepare(
+      `INSERT INTO fee_audit_logs (id, invoice_id, action, previous_status, new_status, actor_name, actor_role, utr, note, created_at)
+       VALUES (?, ?, 'verified_received', ?, 'paid', ?, 'owner', ?, ?, ?)`
+    ).run(uid('aud'), inv.id, inv.status, actorName, inv.utr, `Payment verified. Receipt ${receiptNo} issued.`, now);
+
+    createAlert(
+      db,
+      inv.student_id,
+      'fee',
+      `Fee Receipt Issued: ${receiptNo}`,
+      `Payment of Rs. ${inv.amount} verified (${inv.utr || 'Direct'}). PDF receipt ${receiptNo} is ready.`
+    );
+    recordWhatsApp(
+      db,
+      `${inv.parent_name} (Parent of ${inv.student_name})`,
+      inv.parent_phone,
+      'fee_receipt',
+      `Laasya Innovations: Payment of Rs. ${inv.amount} received & verified${inv.utr ? ` (UTR: ${inv.utr})` : ''}. Receipt ${receiptNo} is available in your Parent Portal.`
+    );
+
+    res.json({ ok: true, receiptNo });
+  });
+
+  router.post('/fees/:id/reject', (req: AuthedRequest, res) => {
+    const { reason } = req.body ?? {};
+    const inv = db
+      .prepare(
+        `SELECT fi.*, s.name as student_name, s.parent_name, s.parent_phone
+         FROM fee_invoices fi JOIN students s ON s.id = fi.student_id WHERE fi.id = ?`
+      )
+      .get(String(req.params.id)) as
+      | { id: string; student_id: string; student_name: string; parent_name: string; parent_phone: string; status: string; utr: string | null; amount: number }
+      | undefined;
+    if (!inv) {
+      res.status(404).json({ error: 'Invoice not found' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const actorName = req.user?.name || 'Owner';
+    const rejectionReason = String(reason || 'UTR could not be matched in bank statement');
+
+    db.prepare(`UPDATE fee_invoices SET status = 'rejected', rejection_reason = ? WHERE id = ?`).run(
+      rejectionReason,
+      inv.id
+    );
+
+    db.prepare(
+      `INSERT INTO fee_audit_logs (id, invoice_id, action, previous_status, new_status, actor_name, actor_role, utr, note, created_at)
+       VALUES (?, ?, 'marked_rejected', ?, 'rejected', ?, 'owner', ?, ?, ?)`
+    ).run(uid('aud'), inv.id, inv.status, actorName, inv.utr, rejectionReason, now);
+
+    createAlert(
+      db,
+      inv.student_id,
+      'fee',
+      `Payment Clarification Needed`,
+      `Payment of Rs. ${inv.amount} (${inv.utr || 'N/A'}) was marked rejected: ${rejectionReason}. Please re-submit.`
+    );
+
+    res.json({ ok: true });
+  });
+
+  router.post('/fees/:id/status', (req: AuthedRequest, res) => {
+    const { status, note } = req.body ?? {};
+    if (!['due', 'pending_verification', 'paid', 'rejected'].includes(status)) {
+      res.status(400).json({ error: 'Invalid status' });
+      return;
+    }
+    const inv = db.prepare(`SELECT * FROM fee_invoices WHERE id = ?`).get(String(req.params.id)) as
+      | { id: string; status: string; utr: string | null; receipt_no: string | null }
+      | undefined;
+    if (!inv) {
+      res.status(404).json({ error: 'Invoice not found' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const actorName = req.user?.name || 'Owner';
+    const receiptNo =
+      status === 'paid' ? inv.receipt_no || `RCPT-2026-${Math.floor(1100 + Math.random() * 8800)}` : inv.receipt_no;
+
+    db.prepare(
+      `UPDATE fee_invoices SET status = ?, receipt_no = ?, verified_at = ?, verified_by = ? WHERE id = ?`
+    ).run(
+      status,
+      receiptNo,
+      status === 'paid' ? now : null,
+      status === 'paid' ? actorName : null,
+      inv.id
+    );
+
+    db.prepare(
+      `INSERT INTO fee_audit_logs (id, invoice_id, action, previous_status, new_status, actor_name, actor_role, utr, note, created_at)
+       VALUES (?, ?, 'status_changed', ?, ?, ?, 'owner', ?, ?, ?)`
+    ).run(uid('aud'), inv.id, inv.status, status, actorName, inv.utr, note || `Status updated from ${inv.status} to ${status}`, now);
+
+    res.json({ ok: true, receiptNo });
+  });
+
+  // 6. Tests & Marks
+  router.get('/tests', (_req, res) => {
+    const tests = db
+      .prepare(
+        `SELECT t.*, b.name as batch_name, b.code as batch_code
+         FROM tests t JOIN batches b ON b.id = t.batch_id
+         ORDER BY CASE t.status WHEN 'draft' THEN 0 ELSE 1 END, t.test_date DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const batches = db.prepare(`SELECT id, code, name, courses_json FROM batches WHERE status = 'Active'`).all();
+
+    const enriched = tests.map((t) => {
+      const roster = db
+        .prepare(
+          `SELECT s.id as student_id, s.roll_no, s.name as student_name, tm.marks, tm.absent, tm.remarks
+           FROM student_batches sb
+           JOIN students s ON s.id = sb.student_id
+           LEFT JOIN test_marks tm ON tm.test_id = ? AND tm.student_id = s.id
+           WHERE sb.batch_id = ?
+           ORDER BY s.roll_no ASC`
+        )
+        .all(t.id as string, t.batch_id as string) as Array<{
+        student_id: string;
+        roll_no: string;
+        student_name: string;
+        marks: number | null;
+        absent: number | null;
+        remarks: string | null;
+      }>;
+
+      return {
+        ...t,
+        marksEntries: roster.map((r) => ({
+          studentId: r.student_id,
+          rollNo: r.roll_no,
+          studentName: r.student_name,
+          marks: r.marks,
+          absent: Boolean(r.absent),
+          remarks: r.remarks || '',
+        })),
+      };
+    });
+
+    res.json({
+      tests: enriched,
+      batches: batches.map((b: Record<string, unknown>) => ({
+        ...b,
+        courses: JSON.parse(b.courses_json as string),
+      })),
+    });
+  });
+
+  router.post('/tests', (req, res) => {
+    const { title, batchId, subject, testDate, maxMarks } = req.body ?? {};
+    if (!title || !batchId || !subject) {
+      res.status(400).json({ error: 'title, batchId, and subject are required' });
+      return;
+    }
+    const id = uid('tst');
+    db.prepare(
+      `INSERT INTO tests (id, title, batch_id, subject, test_date, max_marks, status, published_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'draft', NULL)`
+    ).run(id, title.trim(), batchId, subject.trim(), testDate || todayISO(), Number(maxMarks) || 50);
+
+    res.status(201).json({ id });
+  });
+
+  router.put('/tests/:id/marks', (req, res) => {
+    const { entries } = req.body ?? {};
+    if (!Array.isArray(entries)) {
+      res.status(400).json({ error: 'entries array required' });
+      return;
+    }
+    for (const entry of entries) {
+      const existing = db
+        .prepare(`SELECT id FROM test_marks WHERE test_id = ? AND student_id = ?`)
+        .get(req.params.id, entry.studentId) as { id: string } | undefined;
+      const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null ? null : Number(entry.marks);
+      if (existing) {
+        db.prepare(`UPDATE test_marks SET marks = ?, absent = ?, remarks = ? WHERE id = ?`).run(
+          marksVal,
+          entry.absent ? 1 : 0,
+          String(entry.remarks || ''),
+          existing.id
+        );
+      } else {
+        db.prepare(
+          `INSERT INTO test_marks (id, test_id, student_id, marks, absent, remarks) VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(uid('tm'), req.params.id, entry.studentId, marksVal, entry.absent ? 1 : 0, String(entry.remarks || ''));
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/tests/:id/publish', (req, res) => {
+    const test = db
+      .prepare(`SELECT t.*, b.name as batch_name FROM tests t JOIN batches b ON b.id = t.batch_id WHERE t.id = ?`)
+      .get(String(req.params.id)) as
+      | { id: string; title: string; batch_id: string; batch_name: string; subject: string; max_marks: number; status: string }
+      | undefined;
+    if (!test) {
+      res.status(404).json({ error: 'Test not found' });
+      return;
+    }
+
+    // Save marks if sent alongside publish
+    if (Array.isArray(req.body?.entries)) {
+      for (const entry of req.body.entries) {
+        const existing = db
+          .prepare(`SELECT id FROM test_marks WHERE test_id = ? AND student_id = ?`)
+          .get(test.id, entry.studentId) as { id: string } | undefined;
+        const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null ? null : Number(entry.marks);
+        if (existing) {
+          db.prepare(`UPDATE test_marks SET marks = ?, absent = ?, remarks = ? WHERE id = ?`).run(
+            marksVal,
+            entry.absent ? 1 : 0,
+            String(entry.remarks || ''),
+            existing.id
+          );
+        } else {
+          db.prepare(
+            `INSERT INTO test_marks (id, test_id, student_id, marks, absent, remarks) VALUES (?, ?, ?, ?, ?, ?)`
+          ).run(uid('tm'), test.id, entry.studentId, marksVal, entry.absent ? 1 : 0, String(entry.remarks || ''));
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(`UPDATE tests SET status = 'published', published_at = ? WHERE id = ?`).run(now, test.id);
+
+    const marksRows = db
+      .prepare(
+        `SELECT tm.*, s.name as student_name, s.parent_name, s.parent_phone
+         FROM test_marks tm JOIN students s ON s.id = tm.student_id
+         WHERE tm.test_id = ?`
+      )
+      .all(test.id) as Array<{
+      student_id: string;
+      student_name: string;
+      parent_name: string;
+      parent_phone: string;
+      marks: number | null;
+      absent: number;
+    }>;
+
+    const sorted = marksRows
+      .filter((m) => !m.absent && m.marks !== null)
+      .sort((a, b) => (b.marks ?? 0) - (a.marks ?? 0));
+
+    let currentRank = 1;
+    for (let i = 0; i < sorted.length; i++) {
+      if (i > 0 && sorted[i].marks !== sorted[i - 1].marks) {
+        currentRank = i + 1;
+      }
+      const m = sorted[i];
+      const pct = Math.round(((m.marks ?? 0) / test.max_marks) * 1000) / 10;
+      const grade = computeGrade(pct);
+      createAlert(
+        db,
+        m.student_id,
+        'result',
+        `Test Published: ${test.title}`,
+        `${m.student_name} scored ${m.marks}/${test.max_marks} (${pct}%, Grade ${grade}, Rank ${currentRank}/${sorted.length}).`
+      );
+      recordWhatsApp(
+        db,
+        `${m.parent_name} (Parent of ${m.student_name})`,
+        m.parent_phone,
+        'test_result',
+        `Laasya Innovations: ${test.title} (${test.subject}) published. ${m.student_name} scored ${m.marks}/${test.max_marks} (${pct}%, Grade ${grade}, Rank ${currentRank}).`
+      );
+    }
+
+    res.json({ ok: true, rankedCount: sorted.length });
+  });
+
+  // 7. Homework
+  router.get('/homework', (_req, res) => {
+    const items = db
+      .prepare(
+        `SELECT h.*, b.name as batch_name
+         FROM homework h JOIN batches b ON b.id = h.batch_id
+         ORDER BY h.due_date DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const enriched = items.map((h) => {
+      const submissions = db
+        .prepare(
+          `SELECT s.id as student_id, s.roll_no, s.name as student_name,
+                  COALESCE(hs.status, 'pending') as status, hs.note, hs.submitted_at
+           FROM student_batches sb
+           JOIN students s ON s.id = sb.student_id
+           LEFT JOIN homework_submissions hs ON hs.homework_id = ? AND hs.student_id = s.id
+           WHERE sb.batch_id = ?
+           ORDER BY s.roll_no ASC`
+        )
+        .all(h.id as string, h.batch_id as string);
+      return { ...h, submissions };
+    });
+
+    const batches = db.prepare(`SELECT id, name, courses_json FROM batches WHERE status = 'Active'`).all();
+    res.json({ homework: enriched, batches });
+  });
+
+  router.post('/homework', (req, res) => {
+    const { batchId, subject, title, description, dueDate } = req.body ?? {};
+    if (!batchId || !subject || !title) {
+      res.status(400).json({ error: 'batchId, subject, and title are required' });
+      return;
+    }
+    const id = uid('hw');
+    db.prepare(
+      `INSERT INTO homework (id, batch_id, subject, title, description, due_date, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, batchId, subject, title, description || '', dueDate || todayISO(), new Date().toISOString());
+    res.status(201).json({ id });
+  });
+
+  router.post('/homework/:id/status', (req, res) => {
+    const { studentId, status } = req.body ?? {};
+    if (!studentId || !['pending', 'submitted', 'reviewed'].includes(status)) {
+      res.status(400).json({ error: 'Invalid status' });
+      return;
+    }
+    db.prepare(
+      `INSERT INTO homework_submissions (homework_id, student_id, status, submitted_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(homework_id, student_id) DO UPDATE SET status = excluded.status`
+    ).run(req.params.id, studentId, status, new Date().toISOString());
+    res.json({ ok: true });
+  });
+
+  router.delete('/homework/:id', (req, res) => {
+    db.prepare(`DELETE FROM homework WHERE id = ?`).run(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // 8. Notes / Study Materials
+  router.get('/materials', (_req, res) => {
+    const notes = db
+      .prepare(
+        `SELECT sn.*, b.name as batch_name
+         FROM study_notes sn LEFT JOIN batches b ON b.id = sn.batch_id
+         ORDER BY sn.created_at DESC`
+      )
+      .all();
+    const batches = db.prepare(`SELECT id, name FROM batches WHERE status = 'Active'`).all();
+    res.json({ notes, batches });
+  });
+
+  router.post('/materials', (req, res) => {
+    const { batchId, course, title, summary, content, resourceType } = req.body ?? {};
+    if (!course || !title || !content) {
+      res.status(400).json({ error: 'course, title, and content are required' });
+      return;
+    }
+    const id = uid('nt');
+    db.prepare(
+      `INSERT INTO study_notes (id, batch_id, course, title, summary, content, resource_type, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, batchId || null, course, title, summary || '', content, resourceType || 'Guide', new Date().toISOString());
+    res.status(201).json({ id });
+  });
+
+  router.delete('/materials/:id', (req, res) => {
+    db.prepare(`DELETE FROM study_notes WHERE id = ?`).run(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // 9. Notices
+  router.get('/notices', (_req, res) => {
+    const notices = db
+      .prepare(
+        `SELECT n.*, b.name as batch_name
+         FROM notices n LEFT JOIN batches b ON b.id = n.batch_id
+         ORDER BY n.created_at DESC`
+      )
+      .all();
+    const batches = db.prepare(`SELECT id, name FROM batches WHERE status = 'Active'`).all();
+    res.json({ notices, batches });
+  });
+
+  router.post('/notices', (req, res) => {
+    const { batchId, title, body, priority } = req.body ?? {};
+    if (!title || !body) {
+      res.status(400).json({ error: 'title and body are required' });
+      return;
+    }
+    const id = uid('no');
+    db.prepare(
+      `INSERT INTO notices (id, batch_id, title, body, priority, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(id, batchId || null, title, body, priority || 'Normal', new Date().toISOString());
+    res.status(201).json({ id });
+  });
+
+  router.delete('/notices/:id', (req, res) => {
+    db.prepare(`DELETE FROM notices WHERE id = ?`).run(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // 10. Timetable
+  router.get('/timetable', (_req, res) => {
+    const slots = db
+      .prepare(
+        `SELECT ts.*, b.name as batch_name, b.code as batch_code
+         FROM timetable_slots ts JOIN batches b ON b.id = ts.batch_id
+         ORDER BY ts.start_time ASC`
+      )
+      .all();
+    const batches = db.prepare(`SELECT id, code, name, room FROM batches WHERE status = 'Active'`).all();
+    const teachers = db.prepare(`SELECT id, name FROM teachers`).all();
+    res.json({ slots, batches, teachers });
+  });
+
+  router.post('/timetable', (req, res) => {
+    const { batchId, dayOfWeek, startTime, endTime, subject, room, teacherName } = req.body ?? {};
+    if (!batchId || !dayOfWeek || !startTime || !endTime || !subject) {
+      res.status(400).json({ error: 'All slot fields are required' });
+      return;
+    }
+    const id = uid('tt');
+    db.prepare(
+      `INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, batchId, dayOfWeek, startTime, endTime, subject, room || 'Lab 1', teacherName || 'Faculty');
+    res.status(201).json({ id });
+  });
+
+  router.delete('/timetable/:id', (req, res) => {
+    db.prepare(`DELETE FROM timetable_slots WHERE id = ?`).run(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // 11. Enquiries & Admissions
+  router.get('/enquiries', (_req, res) => {
+    const rows = db.prepare(`SELECT * FROM enquiries ORDER BY created_at DESC`).all() as Array<Record<string, unknown>>;
+    const batches = db.prepare(`SELECT id, code, name, start_time, end_time, monthly_fee, courses_json FROM batches WHERE status = 'Active'`).all();
+    res.json({
+      enquiries: rows.map((r) => ({ ...r, courses: JSON.parse(r.courses_json as string) })),
+      batches: batches.map((b: Record<string, unknown>) => ({ ...b, courses: JSON.parse(b.courses_json as string) })),
+    });
+  });
+
+  router.post('/enquiries', (req, res) => {
+    const { name, phone, email, courses, preferredTiming, source, demoDate, notes } = req.body ?? {};
+    if (!name || !phone) {
+      res.status(400).json({ error: 'name and phone required' });
+      return;
+    }
+    const id = uid('enq');
+    const status = demoDate ? 'Demo Booked' : 'New';
+    db.prepare(
+      `INSERT INTO enquiries (id, name, phone, email, courses_json, preferred_timing, source, status, demo_date, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      name,
+      phone,
+      email || '',
+      JSON.stringify(Array.isArray(courses) && courses.length ? courses : ['MS Office']),
+      preferredTiming || 'Morning (9:00 AM - 10:30 AM)',
+      source || 'Walk-in',
+      status,
+      demoDate || null,
+      notes || '',
+      new Date().toISOString()
+    );
+    res.status(201).json({ id });
+  });
+
+  router.put('/enquiries/:id', (req, res) => {
+    const { status, demoDate, notes } = req.body ?? {};
+    db.prepare(`UPDATE enquiries SET status = ?, demo_date = ?, notes = ? WHERE id = ?`).run(
+      status,
+      demoDate || null,
+      notes || '',
+      req.params.id
+    );
+    res.json({ ok: true });
+  });
+
+  router.post('/enquiries/:id/whatsapp-reply', (req, res) => {
+    const enq = db.prepare(`SELECT * FROM enquiries WHERE id = ?`).get(req.params.id) as
+      | { id: string; name: string; phone: string; courses_json: string; preferred_timing: string; status: string }
+      | undefined;
+    if (!enq) {
+      res.status(404).json({ error: 'Enquiry not found' });
+      return;
+    }
+    const courses = JSON.parse(enq.courses_json) as string[];
+    const settings = db
+      .prepare(`SELECT name, address, phone, hours FROM institute_settings WHERE id = 1`)
+      .get() as { name: string; address: string; phone: string; hours: string };
+
+    const customMsg =
+      req.body?.message ||
+      `Hello ${enq.name}, thank you for contacting ${settings.name}. For ${courses.join(', ')}, our ${enq.preferred_timing} batch has seats open. Visit us at ${settings.address} (${settings.hours}) or call ${settings.phone} for your demo session.`;
+
+    recordWhatsApp(db, enq.name, enq.phone, 'enquiry_reply', customMsg);
+    if (enq.status === 'New') {
+      db.prepare(`UPDATE enquiries SET status = 'Contacted' WHERE id = ?`).run(enq.id);
+    }
+    const cleanDigits = enq.phone.replace(/\D/g, '');
+    const waUrl = `https://wa.me/${cleanDigits}?text=${encodeURIComponent(customMsg)}`;
+    res.json({ ok: true, message: customMsg, waUrl });
+  });
+
+  router.post('/enquiries/:id/convert', (req, res) => {
+    const enq = db.prepare(`SELECT * FROM enquiries WHERE id = ?`).get(req.params.id) as
+      | { id: string; name: string; phone: string; email: string }
+      | undefined;
+    if (!enq) {
+      res.status(404).json({ error: 'Enquiry not found' });
+      return;
+    }
+    const batchId = req.body?.batchId || 'b1';
+    const count = (db.prepare(`SELECT COUNT(*) as cnt FROM students`).get() as { cnt: number }).cnt;
+    const rollNo = `LI-2026-${String(count + 1).padStart(3, '0')}`;
+    const stuId = uid('stu');
+    const sEmail = (enq.email || `${rollNo.toLowerCase()}@laasyainnovations.in`).toLowerCase();
+    const today = todayISO();
+
+    db.prepare(
+      `INSERT INTO students (id, roll_no, name, phone, email, join_date, status, parent_name, parent_phone, parent_email)
+       VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)`
+    ).run(stuId, rollNo, enq.name, enq.phone, sEmail, today, `${enq.name} (Guardian)`, enq.phone, '');
+
+    db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).run(stuId, batchId);
+    db.prepare(`UPDATE enquiries SET status = 'Enrolled' WHERE id = ?`).run(enq.id);
+
+    res.json({ ok: true, studentId: stuId, rollNo });
+  });
+
+  // 12. Progress Reports
+  router.get('/reports', (req, res) => {
+    const month = (req.query.month as string) || currentMonthISO();
+    const students = db.prepare(`SELECT id, roll_no, name FROM students ORDER BY roll_no ASC`).all() as Array<{
+      id: string;
+      roll_no: string;
+      name: string;
+    }>;
+    const selectedId = (req.query.studentId as string) || students[0]?.id;
+    const report = selectedId ? buildStudentProgressReport(db, selectedId, month) : null;
+    res.json({ students, month, report });
+  });
+
+  router.post('/reports/:studentId/remark', (req, res) => {
+    const { month, teacherRemark } = req.body ?? {};
+    const m = month || currentMonthISO();
+    db.prepare(
+      `INSERT INTO report_remarks (id, student_id, month, teacher_remark, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(student_id, month) DO UPDATE SET teacher_remark = excluded.teacher_remark, updated_at = excluded.updated_at`
+    ).run(uid('rem'), req.params.studentId, m, String(teacherRemark || ''), new Date().toISOString());
+    res.json({ ok: true });
+  });
+
+  // 13. Teachers
+  router.get('/teachers', (_req, res) => {
+    const teachers = db.prepare(`SELECT * FROM teachers ORDER BY name ASC`).all() as Array<Record<string, unknown>>;
+    const enriched = teachers.map((t) => {
+      const assignedBatches = db
+        .prepare(`SELECT id, code, name, start_time, end_time FROM batches WHERE teacher_id = ?`)
+        .all(t.id as string);
+      return { ...t, batches: assignedBatches };
+    });
+    res.json({ teachers: enriched });
+  });
+
+  router.post('/teachers', (req, res) => {
+    const { name, qualification, specialization, phone, email } = req.body ?? {};
+    if (!name || !specialization) {
+      res.status(400).json({ error: 'name and specialization required' });
+      return;
+    }
+    const id = uid('t');
+    db.prepare(
+      `INSERT INTO teachers (id, name, qualification, specialization, phone, email, status)
+       VALUES (?, ?, ?, ?, ?, ?, 'Active')`
+    ).run(id, name, qualification || 'Instructor', specialization, phone || '', email || '');
+
+    const tLogin = normalizeLoginId(String(phone || email || id));
+    db.prepare(
+      `INSERT OR IGNORE INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
+       VALUES (?, ?, ?, ?, 1, 'teacher', ?, ?, NULL)`
+    ).run(uid('u'), tLogin, String(email || '').trim().toLowerCase(), hashPassword('laasya123'), String(name).trim(), String(phone || '').trim());
+
+    res.status(201).json({ id });
+  });
+
+  router.put('/teachers/:id', (req, res) => {
+    const { name, qualification, specialization, phone, email, status } = req.body ?? {};
+    db.prepare(
+      `UPDATE teachers SET name = ?, qualification = ?, specialization = ?, phone = ?, email = ?, status = ? WHERE id = ?`
+    ).run(name, qualification, specialization, phone, email, status || 'Active', req.params.id);
+    res.json({ ok: true });
+  });
+
+  router.delete('/teachers/:id', (req, res) => {
+    db.prepare(`DELETE FROM teachers WHERE id = ?`).run(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // 14. Holidays
+  router.get('/holidays', (_req, res) => {
+    const holidays = db.prepare(`SELECT * FROM holidays ORDER BY date ASC`).all();
+    res.json({ holidays });
+  });
+
+  router.post('/holidays', (req, res) => {
+    const { date, title, type } = req.body ?? {};
+    if (!date || !title) {
+      res.status(400).json({ error: 'date and title required' });
+      return;
+    }
+    const id = uid('hol');
+    db.prepare(`INSERT INTO holidays (id, date, title, type) VALUES (?, ?, ?, ?)`).run(
+      id,
+      date,
+      title,
+      type || 'Institute Holiday'
+    );
+    res.status(201).json({ id });
+  });
+
+  router.delete('/holidays/:id', (req, res) => {
+    db.prepare(`DELETE FROM holidays WHERE id = ?`).run(req.params.id);
+    res.json({ ok: true });
+  });
+
+  // 15. Settings & Resend Email Config + B2 Storage
+  router.get('/settings', (_req, res) => {
+    const raw = db.prepare(`SELECT * FROM institute_settings WHERE id = 1`).get() as Record<string, unknown>;
+    const apiKey = String(raw.resend_api_key || '') || process.env.RESEND_API_KEY || '';
+    const maskedKey = apiKey ? `${apiKey.slice(0, 6)}...${apiKey.slice(-4)}` : '';
+    const emailLogs = db.prepare(`SELECT * FROM email_logs ORDER BY created_at DESC LIMIT 20`).all();
+    const b2Configured = Boolean(process.env.B2_KEY_ID && process.env.B2_APPLICATION_KEY);
+    res.json({
+      settings: {
+        ...raw,
+        resend_api_key: '',
+        has_resend_api_key: Boolean(apiKey),
+        resend_api_key_masked: maskedKey,
+        b2_configured: b2Configured,
+        b2_bucket_name: process.env.B2_BUCKET_NAME || 'laasya-innovations-storage',
+      },
+      emailLogs,
+    });
+  });
+
+  router.put('/settings', (req, res) => {
+    const current = db.prepare(`SELECT * FROM institute_settings WHERE id = 1`).get() as Record<string, unknown>;
+    const body = req.body ?? {};
+    const incomingResendKey =
+      typeof body.resend_api_key === 'string' && body.resend_api_key.trim() !== ''
+        ? body.resend_api_key.trim()
+        : String(current.resend_api_key || '');
+
+    db.prepare(
+      `UPDATE institute_settings
+       SET name = ?, tagline = ?, address = ?, phone = ?, website = ?, hours = ?, upi_id = ?,
+           brand_color = ?, logo_data_url = ?, campus_lat = ?, campus_lng = ?, geofence_radius_m = ?,
+           whatsapp_connected = ?, whatsapp_number = ?, admin_email = ?, resend_api_key = ?, resend_from_email = ?
+       WHERE id = 1`
+    ).run(
+      String(body.name ?? current.name ?? ''),
+      String(body.tagline ?? current.tagline ?? ''),
+      String(body.address ?? current.address ?? ''),
+      String(body.phone ?? current.phone ?? ''),
+      String(body.website ?? current.website ?? ''),
+      String(body.hours ?? current.hours ?? ''),
+      String(body.upi_id ?? current.upi_id ?? ''),
+      String(body.brand_color ?? current.brand_color ?? '#1E3A5F'),
+      body.logo_data_url !== undefined
+        ? (body.logo_data_url ? String(body.logo_data_url) : null)
+        : (current.logo_data_url ? String(current.logo_data_url) : null),
+      Number(body.campus_lat ?? current.campus_lat ?? 14.7245),
+      Number(body.campus_lng ?? current.campus_lng ?? 78.7322),
+      Number(body.geofence_radius_m ?? current.geofence_radius_m ?? 150),
+      body.whatsapp_connected !== undefined ? (body.whatsapp_connected ? 1 : 0) : Number(current.whatsapp_connected ?? 0),
+      String(body.whatsapp_number ?? current.whatsapp_number ?? ''),
+      String(body.admin_email ?? current.admin_email ?? 'official@zenstro.in').trim(),
+      incomingResendKey,
+      String(body.resend_from_email ?? current.resend_from_email ?? 'Laasya Innovations <onboarding@resend.dev>').trim()
+    );
+
+    const updated = db.prepare(`SELECT * FROM institute_settings WHERE id = 1`).get() as Record<string, unknown>;
+    const apiKey = String(updated.resend_api_key || '');
+    res.json({
+      settings: {
+        ...updated,
+        resend_api_key: '',
+        has_resend_api_key: Boolean(apiKey),
+        resend_api_key_masked: apiKey ? `${apiKey.slice(0, 6)}...${apiKey.slice(-4)}` : '',
+      },
+    });
+  });
+
+  router.post('/settings/test-email', async (_req, res) => {
+    const settings = db
+      .prepare(`SELECT name, address, phone, admin_email FROM institute_settings WHERE id = 1`)
+      .get() as { name: string; address: string; phone: string; admin_email: string };
+
+    const result = await sendResendEmail(db, {
+      to: settings.admin_email,
+      subject: `${settings.name} - Test Email Verification`,
+      text: `${settings.name}\n${settings.address}\nPhone: ${settings.phone}\n\nYour Resend email configuration is working.`,
+      html: `<p><strong>${settings.name}</strong><br/>${settings.address}<br/>Phone: ${settings.phone}</p><p>Your Resend email configuration is working.</p>`,
+      purpose: 'test_email',
+    });
+    res.json(result);
+  });
+
+  router.post('/storage/test', async (_req, res) => {
+    const keyId = process.env.B2_KEY_ID || '';
+    const applicationKey = process.env.B2_APPLICATION_KEY || '';
+    const bucketName = process.env.B2_BUCKET_NAME || 'laasya-innovations-storage';
+    if (!keyId || !applicationKey) {
+      res.status(400).json({ ok: false, error: 'Backblaze B2 credentials not configured' });
+      return;
+    }
+    try {
+      const auth = await authorizeB2({ keyId, applicationKey, bucketName });
+      res.json({ ok: true, bucketName, apiUrl: auth.apiUrl });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'B2 error' });
+    }
+  });
+
+  router.post('/storage/backup', async (_req, res) => {
+    const keyId = process.env.B2_KEY_ID || '';
+    const applicationKey = process.env.B2_APPLICATION_KEY || '';
+    const bucketName = process.env.B2_BUCKET_NAME || 'laasya-innovations-storage';
+    if (!keyId || !applicationKey) {
+      res.status(400).json({ ok: false, error: 'Backblaze B2 credentials not configured' });
+      return;
+    }
+    const snapshot = {
+      exportedAt: new Date().toISOString(),
+      batches: db.prepare(`SELECT * FROM batches`).all(),
+      students: db.prepare(`SELECT * FROM students`).all(),
+      fee_invoices: db.prepare(`SELECT * FROM fee_invoices`).all(),
+      tests: db.prepare(`SELECT * FROM tests`).all(),
+      enquiries: db.prepare(`SELECT * FROM enquiries`).all(),
+    };
+    const bytes = new TextEncoder().encode(JSON.stringify(snapshot, null, 2));
+    const fileName = `backups/snapshot_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    const uploaded = await uploadToB2(
+      { keyId, applicationKey, bucketName, bucketId: process.env.B2_BUCKET_ID },
+      { fileName, contentType: 'application/json', bytes }
+    );
+    res.json({ ok: true, ...uploaded });
+  });
+
+  router.get('/whatsapp', (_req, res) => {
+    const settings = db
+      .prepare(`SELECT whatsapp_connected, whatsapp_number, name FROM institute_settings WHERE id = 1`)
+      .get();
+    const logs = db.prepare(`SELECT * FROM whatsapp_logs ORDER BY created_at DESC LIMIT 100`).all();
+    res.json({ settings, logs });
+  });
+
+  router.post('/whatsapp/toggle', (req, res) => {
+    const { connected, number } = req.body ?? {};
+    db.prepare(`UPDATE institute_settings SET whatsapp_connected = ?, whatsapp_number = COALESCE(?, whatsapp_number) WHERE id = 1`).run(
+      connected ? 1 : 0,
+      number || null
+    );
+    res.json({ ok: true });
+  });
+
+  // 16. Plan & Billing
+  router.get('/billing', (_req, res) => {
+    const settings = db
+      .prepare(`SELECT active_plan, billing_cycle FROM institute_settings WHERE id = 1`)
+      .get();
+    const invoices = db.prepare(`SELECT * FROM billing_invoices ORDER BY created_at DESC`).all();
+    res.json({ settings, invoices });
+  });
+
+  router.post('/billing/checkout', (req, res) => {
+    const { planName, billingCycle, amount, paymentMethod } = req.body ?? {};
+    if (!planName || !amount) {
+      res.status(400).json({ error: 'planName and amount are required' });
+      return;
+    }
+    const txRef = `PAY-LAASYA-${Date.now().toString().slice(-6)}`;
+    const id = uid('bill');
+    db.prepare(
+      `INSERT INTO billing_invoices (id, plan_name, billing_cycle, amount, payment_method, transaction_ref, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'Paid', ?)`
+    ).run(id, planName, billingCycle || 'monthly', Number(amount), paymentMethod || 'UPI', txRef, new Date().toISOString());
+
+    db.prepare(`UPDATE institute_settings SET active_plan = ?, billing_cycle = ? WHERE id = 1`).run(
+      planName,
+      billingCycle || 'monthly'
+    );
+    res.status(201).json({ id, transactionRef: txRef, activePlan: planName });
+  });
+
+  return router;
+}

@@ -1,0 +1,413 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type { Request, Response, NextFunction } from 'express';
+
+export interface SessionUser {
+  id: string;
+  loginId: string;
+  email: string;
+  role: 'owner' | 'teacher' | 'student' | 'parent';
+  name: string;
+  phone: string;
+  linkedStudentId: string | null;
+  mustChangePassword: boolean;
+}
+
+export interface AuthedRequest extends Request {
+  user?: SessionUser;
+}
+
+export function uid(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export function computeGrade(pct: number): string {
+  if (pct >= 90) return 'A+';
+  if (pct >= 80) return 'A';
+  if (pct >= 70) return 'B+';
+  if (pct >= 60) return 'B';
+  if (pct >= 50) return 'C';
+  return 'Needs Attention';
+}
+
+export function getSessionUser(db: DatabaseSync, req: Request): SessionUser | null {
+  const bearer = req.headers.authorization?.startsWith('Bearer ')
+    ? req.headers.authorization.slice(7).trim()
+    : null;
+  const cookieToken = req.cookies?.laasya_session as string | undefined;
+  const token = bearer || cookieToken;
+  if (!token) return null;
+
+  const row = db
+    .prepare(
+      `SELECT u.id, u.login_id, u.email, u.role, u.name, u.phone, u.linked_student_id,
+              u.must_change_password, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token = ?`
+    )
+    .get(token) as
+    | {
+        id: string;
+        login_id: string;
+        email: string;
+        role: 'owner' | 'teacher' | 'student' | 'parent';
+        name: string;
+        phone: string;
+        linked_student_id: string | null;
+        must_change_password: number;
+        expires_at: string;
+      }
+    | undefined;
+
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+
+  return {
+    id: row.id,
+    loginId: row.login_id,
+    email: row.email,
+    role: row.role,
+    name: row.name,
+    phone: row.phone,
+    linkedStudentId: row.linked_student_id,
+    mustChangePassword: Boolean(row.must_change_password),
+  };
+}
+
+export function attachAuth(db: DatabaseSync) {
+  return (req: AuthedRequest, _res: Response, next: NextFunction) => {
+    const user = getSessionUser(db, req);
+    if (user) {
+      req.user = user;
+    }
+    next();
+  };
+}
+
+export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  next();
+}
+
+export function requireRole(roles: Array<'owner' | 'teacher' | 'student' | 'parent'> | 'owner' | 'teacher' | 'student' | 'parent') {
+  const allowed = Array.isArray(roles) ? roles : [roles];
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (!allowed.includes(req.user.role)) {
+      res.status(403).json({ error: `Access denied: ${allowed.join(' or ')} role required` });
+      return;
+    }
+    next();
+  };
+}
+
+export function createSession(db: DatabaseSync, userId: string): string {
+  const token = crypto.randomBytes(24).toString('hex');
+  const now = new Date();
+  const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  db.prepare('INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)').run(
+    token,
+    userId,
+    now.toISOString(),
+    expires.toISOString()
+  );
+  return token;
+}
+
+export async function sendResendEmail(
+  db: DatabaseSync,
+  opts: { to: string; subject: string; text: string; html: string; purpose: string }
+): Promise<{ sent: boolean; status: string; providerId?: string; error?: string }> {
+  const settings = db
+    .prepare('SELECT resend_api_key, resend_from_email FROM institute_settings WHERE id = 1')
+    .get() as { resend_api_key: string; resend_from_email: string } | undefined;
+
+  const apiKey = (settings?.resend_api_key || process.env.RESEND_API_KEY || '').trim();
+  const fromEmail = (settings?.resend_from_email || 'Laasya Innovations <onboarding@resend.dev>').trim();
+  const now = new Date().toISOString();
+
+  if (!apiKey) {
+    db.prepare(
+      `INSERT INTO email_logs (id, recipient_email, subject, purpose, status, provider_id, error_message, created_at)
+       VALUES (?, ?, ?, ?, 'Pending API Key', NULL, 'Resend API key not configured yet', ?)`
+    ).run(uid('eml'), opts.to, opts.subject, opts.purpose, now);
+    return { sent: false, status: 'Pending API Key', error: 'Resend API key not configured yet' };
+  }
+
+  try {
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [opts.to],
+        subject: opts.subject,
+        html: opts.html,
+        text: opts.text,
+      }),
+    });
+    const payload = (await resp.json().catch(() => ({}))) as { id?: string; message?: string };
+    if (!resp.ok) {
+      const errMsg = payload.message || `HTTP ${resp.status}`;
+      db.prepare(
+        `INSERT INTO email_logs (id, recipient_email, subject, purpose, status, provider_id, error_message, created_at)
+         VALUES (?, ?, ?, ?, 'Failed', NULL, ?, ?)`
+      ).run(uid('eml'), opts.to, opts.subject, opts.purpose, errMsg, now);
+      return { sent: false, status: 'Failed', error: errMsg };
+    }
+
+    db.prepare(
+      `INSERT INTO email_logs (id, recipient_email, subject, purpose, status, provider_id, error_message, created_at)
+       VALUES (?, ?, ?, ?, 'Sent', ?, NULL, ?)`
+    ).run(uid('eml'), opts.to, opts.subject, opts.purpose, payload.id || null, now);
+    return { sent: true, status: 'Sent', providerId: payload.id };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Network error';
+    db.prepare(
+      `INSERT INTO email_logs (id, recipient_email, subject, purpose, status, provider_id, error_message, created_at)
+       VALUES (?, ?, ?, ?, 'Failed', NULL, ?, ?)`
+    ).run(uid('eml'), opts.to, opts.subject, opts.purpose, errMsg, now);
+    return { sent: false, status: 'Failed', error: errMsg };
+  }
+}
+
+export function recordWhatsApp(
+  db: DatabaseSync,
+  recipientName: string,
+  recipientPhone: string,
+  templateType: string,
+  messageBody: string
+): void {
+  const settings = db
+    .prepare('SELECT whatsapp_connected FROM institute_settings WHERE id = 1')
+    .get() as { whatsapp_connected: number } | undefined;
+  const status = settings?.whatsapp_connected ? 'Sent via Sandbox' : 'Preview Queued';
+  db.prepare(
+    `INSERT INTO whatsapp_logs (id, recipient_name, recipient_phone, template_type, message_body, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(uid('wa'), recipientName, recipientPhone, templateType, messageBody, status, new Date().toISOString());
+}
+
+export function createAlert(
+  db: DatabaseSync,
+  studentId: string,
+  category: 'attendance' | 'fee' | 'result' | 'notice',
+  title: string,
+  message: string
+): void {
+  db.prepare(
+    `INSERT INTO alerts (id, student_id, category, title, message, is_read, created_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?)`
+  ).run(uid('al'), studentId, category, title, message, new Date().toISOString());
+}
+
+export function buildStudentTestRows(db: DatabaseSync, studentId: string) {
+  const rows = db
+    .prepare(
+      `SELECT t.id as test_id, t.title, t.batch_id, b.name as batch_name, t.subject, t.test_date, t.max_marks,
+              t.published_at, tm.marks, tm.absent, tm.remarks
+       FROM test_marks tm
+       JOIN tests t ON t.id = tm.test_id
+       JOIN batches b ON b.id = t.batch_id
+       WHERE tm.student_id = ? AND t.status = 'published'
+       ORDER BY t.test_date ASC, t.published_at ASC`
+    )
+    .all(studentId) as Array<{
+    test_id: string;
+    title: string;
+    batch_id: string;
+    batch_name: string;
+    subject: string;
+    test_date: string;
+    max_marks: number;
+    published_at: string;
+    marks: number | null;
+    absent: number;
+    remarks: string;
+  }>;
+
+  const rankStmt = db.prepare(`SELECT student_id, marks, absent FROM test_marks WHERE test_id = ?`);
+
+  return rows.map((r) => {
+    const allMarks = rankStmt.all(r.test_id) as Array<{
+      student_id: string;
+      marks: number | null;
+      absent: number;
+    }>;
+    const valid = allMarks
+      .filter((m) => !m.absent && m.marks !== null)
+      .sort((a, b) => (b.marks ?? 0) - (a.marks ?? 0));
+
+    let rank: number | null = null;
+    if (!r.absent && r.marks !== null) {
+      let currentRank = 1;
+      for (let i = 0; i < valid.length; i++) {
+        if (i > 0 && valid[i].marks !== valid[i - 1].marks) {
+          currentRank = i + 1;
+        }
+        if (valid[i].student_id === studentId) {
+          rank = currentRank;
+          break;
+        }
+      }
+    }
+
+    const pct =
+      !r.absent && r.marks !== null && r.max_marks > 0
+        ? Math.round((r.marks / r.max_marks) * 1000) / 10
+        : 0;
+
+    return {
+      testId: r.test_id,
+      title: r.title,
+      batchId: r.batch_id,
+      batchName: r.batch_name,
+      subject: r.subject,
+      testDate: r.test_date,
+      maxMarks: r.max_marks,
+      marks: r.marks,
+      absent: Boolean(r.absent),
+      percentage: pct,
+      grade: r.absent ? 'Absent' : computeGrade(pct),
+      rank,
+      totalParticipants: valid.length,
+      remarks: r.remarks || '',
+    };
+  });
+}
+
+export function buildStudentProgressReport(db: DatabaseSync, studentId: string, month: string) {
+  const student = db
+    .prepare(
+      `SELECT id, roll_no, name, phone, email, join_date, status, parent_name, parent_phone
+       FROM students WHERE id = ?`
+    )
+    .get(studentId) as
+    | {
+        id: string;
+        roll_no: string;
+        name: string;
+        phone: string;
+        email: string;
+        join_date: string;
+        status: string;
+        parent_name: string;
+        parent_phone: string;
+      }
+    | undefined;
+
+  if (!student) return null;
+
+  const batches = db
+    .prepare(
+      `SELECT b.id, b.code, b.name, b.courses_json, b.start_time, b.end_time
+       FROM student_batches sb
+       JOIN batches b ON b.id = sb.batch_id
+       WHERE sb.student_id = ?`
+    )
+    .all(studentId) as Array<{
+    id: string;
+    code: string;
+    name: string;
+    courses_json: string;
+    start_time: string;
+    end_time: string;
+  }>;
+
+  const attRows = db
+    .prepare(
+      `SELECT date, status, batch_id
+       FROM attendance_records
+       WHERE student_id = ? AND date LIKE ?
+       ORDER BY date DESC`
+    )
+    .all(studentId, `${month}%`) as Array<{ date: string; status: string; batch_id: string }>;
+
+  const allAttRows =
+    attRows.length > 0
+      ? attRows
+      : (db
+          .prepare(
+            `SELECT date, status, batch_id
+             FROM attendance_records
+             WHERE student_id = ?
+             ORDER BY date DESC`
+          )
+          .all(studentId) as Array<{ date: string; status: string; batch_id: string }>);
+
+  const totalSessions = allAttRows.length;
+  const presentCount = allAttRows.filter((a) => a.status === 'present').length;
+  const lateCount = allAttRows.filter((a) => a.status === 'late').length;
+  const absentCount = allAttRows.filter((a) => a.status === 'absent').length;
+  const attendancePct =
+    totalSessions > 0 ? Math.round(((presentCount + lateCount) / totalSessions) * 1000) / 10 : 100;
+
+  const testResults = buildStudentTestRows(db, studentId);
+  const scoredTests = testResults.filter((t) => !t.absent && t.marks !== null);
+  const averagePct =
+    scoredTests.length > 0
+      ? Math.round(
+          (scoredTests.reduce((acc, t) => acc + t.percentage, 0) / scoredTests.length) * 10
+        ) / 10
+      : 0;
+
+  const remarkRow = db
+    .prepare(`SELECT teacher_remark, updated_at FROM report_remarks WHERE student_id = ? AND month = ?`)
+    .get(studentId, month) as { teacher_remark: string; updated_at: string } | undefined;
+
+  const institute = db
+    .prepare(`SELECT name, tagline, address, phone, website, brand_color, logo_data_url FROM institute_settings WHERE id = 1`)
+    .get();
+
+  return {
+    month,
+    institute,
+    student: {
+      id: student.id,
+      rollNo: student.roll_no,
+      name: student.name,
+      phone: student.phone,
+      email: student.email,
+      joinDate: student.join_date,
+      parentName: student.parent_name,
+      parentPhone: student.parent_phone,
+      batches: batches.map((b) => ({
+        id: b.id,
+        code: b.code,
+        name: b.name,
+        courses: JSON.parse(b.courses_json) as string[],
+        timing: `${b.start_time} - ${b.end_time}`,
+      })),
+    },
+    attendance: {
+      totalSessions,
+      present: presentCount,
+      late: lateCount,
+      absent: absentCount,
+      percentage: attendancePct,
+      periodUsed: attRows.length > 0 ? month : 'Overall',
+    },
+    academics: {
+      averagePercentage: averagePct,
+      overallGrade: scoredTests.length > 0 ? computeGrade(averagePct) : 'Pending',
+      tests: testResults,
+    },
+    teacherRemark:
+      remarkRow?.teacher_remark ||
+      `${student.name} maintains steady academic engagement across enrolled modules at Laasya Innovations.`,
+    remarkUpdatedAt: remarkRow?.updated_at ?? null,
+  };
+}

@@ -1,0 +1,352 @@
+import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { QrCode, Users, CheckCircle2, XCircle, MapPin } from 'lucide-react';
+import { apiFetch, formatDateTime } from '../../lib/api';
+import { Button, Card, PageHeader, StatusBadge } from '../../components/UI';
+
+interface BatchSummary {
+  id: string;
+  code: string;
+  name: string;
+  start_time: string;
+  end_time: string;
+  room: string;
+  teacher_name: string | null;
+  enrolled_count: number;
+}
+
+interface ActiveSession {
+  id: string;
+  batch_id: string;
+  batch_name: string;
+  batch_code: string;
+  session_code: string;
+  date: string;
+  campus_lat: number;
+  campus_lng: number;
+  radius_m: number;
+  qrSvg: string;
+  scannedCount: number;
+  totalInBatch: number;
+  scannedStudents: Array<{
+    student_id: string;
+    name: string;
+    roll_no: string;
+    marked_at: string;
+    distance_m: number | null;
+  }>;
+}
+
+interface RegisterRow {
+  batch_id: string;
+  batch_name: string;
+  student_id: string;
+  roll_no: string;
+  student_name: string;
+  parent_phone: string;
+  status: string | null;
+  source: string | null;
+  distance_m: number | null;
+  marked_at: string | null;
+}
+
+export function OwnerAttendance() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [batchFilter, setBatchFilter] = useState('');
+  const [batches, setBatches] = useState<BatchSummary[]>([]);
+  const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([]);
+  const [register, setRegister] = useState<RegisterRow[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState('');
+
+  async function load() {
+    const q = new URLSearchParams({ date });
+    if (batchFilter) q.set('batchId', batchFilter);
+    const res = await apiFetch<{
+      date: string;
+      batches: BatchSummary[];
+      activeSessions: ActiveSession[];
+      register: RegisterRow[];
+    }>(`/api/manage/attendance?${q.toString()}`);
+    setBatches(res.batches);
+    setActiveSessions(res.activeSessions);
+    setRegister(res.register);
+  }
+
+  useEffect(() => {
+    load();
+  }, [date, batchFilter]);
+
+  useEffect(() => {
+    const startBatchId = searchParams.get('start');
+    if (startBatchId) {
+      setSearchParams({}, { replace: true });
+      handleStartQr(startBatchId);
+    }
+  }, [searchParams]);
+
+  async function handleStartQr(batchId: string) {
+    setBusy(true);
+    setFeedback('');
+    try {
+      await apiFetch('/api/manage/attendance/qr/start', {
+        method: 'POST',
+        body: JSON.stringify({ batchId, date }),
+      });
+      await load();
+      setFeedback('Live QR attendance session started.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSimulateScan(sessionId: string) {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ simulatedCount: number; remainingUnscanned: number }>(
+        `/api/manage/attendance/qr/${sessionId}/simulate`,
+        { method: 'POST' }
+      );
+      await load();
+      setFeedback(
+        res.simulatedCount > 0
+          ? `Simulated ${res.simulatedCount} student scan(s). ${res.remainingUnscanned} remaining.`
+          : 'All enrolled students in this batch have already scanned.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCloseAndMarkAbsent(sessionId: string) {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ markedAbsentCount: number }>(
+        `/api/manage/attendance/qr/${sessionId}/close`,
+        { method: 'POST' }
+      );
+      await load();
+      setFeedback(
+        `Session closed. ${res.markedAbsentCount} unscanned student(s) marked absent and parent alerts queued.`
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function markManual(batchId: string, studentId: string, status: 'present' | 'absent' | 'late') {
+    await apiFetch('/api/manage/attendance/manual', {
+      method: 'POST',
+      body: JSON.stringify({ batchId, studentId, date, status }),
+    });
+    await load();
+  }
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Attendance & Live QR"
+        subtitle="Start campus-geofenced QR attendance per batch or update the daily register."
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="date"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              className="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm"
+            />
+            <select
+              value={batchFilter}
+              onChange={(e) => setBatchFilter(e.target.value)}
+              className="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-sm"
+            >
+              <option value="">All Batches</option>
+              {batches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        }
+      />
+
+      {feedback && (
+        <div className="rounded-md border border-gray-200 bg-white px-4 py-2.5 text-xs font-medium text-gray-800">
+          {feedback}
+        </div>
+      )}
+
+      {/* Active Live QR Sessions */}
+      {activeSessions.length > 0 && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          {activeSessions.map((sess) => (
+            <Card key={sess.id} className="border-[var(--brand-primary)]/40">
+              <div className="flex flex-col gap-5 sm:flex-row">
+                <div className="flex flex-col items-center justify-center rounded-lg border border-gray-200 bg-gray-50 p-3">
+                  <div
+                    className="h-44 w-44 [&>svg]:h-full [&>svg]:w-full"
+                    dangerouslySetInnerHTML={{ __html: sess.qrSvg }}
+                  />
+                  <span className="mt-2 font-mono text-xs font-semibold tracking-widest text-gray-900">
+                    CODE: {sess.session_code}
+                  </span>
+                </div>
+
+                <div className="flex flex-1 flex-col justify-between">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs text-gray-500">{sess.batch_code}</span>
+                      <StatusBadge status="active" label="Live Session" />
+                    </div>
+                    <h3 className="mt-1 text-base font-semibold text-gray-900">{sess.batch_name}</h3>
+                    <p className="mt-1 flex items-center gap-1.5 text-xs text-gray-500">
+                      <MapPin className="h-3.5 w-3.5" />
+                      Geofence radius: {sess.radius_m}m around campus
+                    </p>
+
+                    <div className="mt-4 rounded-md border border-gray-200 bg-gray-50 px-3 py-2.5">
+                      <p className="text-xs text-gray-500">Scanned Students</p>
+                      <p className="mt-0.5 text-2xl font-semibold text-gray-900 tabular-nums">
+                        {sess.scannedCount} / {sess.totalInBatch}
+                      </p>
+                    </div>
+
+                    {sess.scannedStudents.length > 0 && (
+                      <div className="mt-3 max-h-24 overflow-y-auto text-xs text-gray-600">
+                        {sess.scannedStudents.map((st) => (
+                          <div key={st.student_id} className="flex justify-between py-0.5">
+                            <span>{st.name}</span>
+                            <span className="font-mono text-gray-400">
+                              {st.distance_m ? `${st.distance_m}m` : 'QR'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-4 flex flex-col gap-2 sm:flex-row">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => handleSimulateScan(sess.id)}
+                      className="flex-1"
+                    >
+                      <Users className="h-3.5 w-3.5" />
+                      Simulate students scanning
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busy}
+                      onClick={() => handleCloseAndMarkAbsent(sess.id)}
+                      className="flex-1"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      Close &amp; mark absent
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {/* Batch Cards to Start QR */}
+      <Card>
+        <h2 className="mb-3 text-sm font-semibold text-gray-900">Start QR Attendance by Batch</h2>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {batches.map((b) => {
+            const isActive = activeSessions.some((s) => s.batch_id === b.id);
+            return (
+              <div
+                key={b.id}
+                className="flex items-center justify-between gap-3 rounded-md border border-gray-200 p-3"
+              >
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-medium text-gray-900">{b.name}</p>
+                  <p className="mt-0.5 text-xs text-gray-500">
+                    {b.start_time} - {b.end_time} | {b.enrolled_count} students
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant={isActive ? 'secondary' : 'outline'}
+                  disabled={busy || isActive}
+                  onClick={() => handleStartQr(b.id)}
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  {isActive ? 'Live' : 'Start QR'}
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+
+      {/* Daily Register */}
+      <Card padding={false}>
+        <div className="border-b border-gray-200 px-4 py-3 sm:px-5">
+          <h2 className="text-sm font-semibold text-gray-900">Daily Attendance Register ({date})</h2>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[640px] text-left text-xs">
+            <thead className="border-b border-gray-200 bg-gray-50 text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+              <tr>
+                <th className="px-4 py-3">Roll No</th>
+                <th className="px-4 py-3">Student</th>
+                <th className="px-4 py-3">Batch</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Method</th>
+                <th className="px-4 py-3 text-right">Mark Manually</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {register.map((row) => (
+                <tr key={`${row.batch_id}-${row.student_id}`} className="hover:bg-gray-50/70">
+                  <td className="px-4 py-3 font-mono text-gray-600">{row.roll_no}</td>
+                  <td className="px-4 py-3 font-medium text-gray-900">{row.student_name}</td>
+                  <td className="px-4 py-3 text-gray-600">{row.batch_name}</td>
+                  <td className="px-4 py-3">
+                    {row.status ? (
+                      <StatusBadge status={row.status} />
+                    ) : (
+                      <span className="text-gray-400">Not marked</span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-gray-500">
+                    {row.source ? `${row.source.toUpperCase()}${row.distance_m ? ` (${row.distance_m}m)` : ''}` : '-'}
+                    {row.marked_at ? ` · ${formatDateTime(row.marked_at)}` : ''}
+                  </td>
+                  <td className="px-4 py-3 text-right">
+                    <div className="inline-flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => markManual(row.batch_id, row.student_id, 'present')}
+                        className="rounded border border-gray-200 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50"
+                      >
+                        <CheckCircle2 className="mr-1 inline h-3 w-3" />
+                        Present
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => markManual(row.batch_id, row.student_id, 'absent')}
+                        className="rounded border border-gray-200 px-2 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50"
+                      >
+                        Absent
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+    </div>
+  );
+}
