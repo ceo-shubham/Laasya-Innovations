@@ -11,6 +11,9 @@ import {
 import {
   buildStudentProgressReport,
   createAlert,
+  escapeHtml,
+  generateReceiptNo,
+  generateSessionCode,
   getB2Config,
   recordWhatsApp,
   sendResendEmail,
@@ -18,6 +21,21 @@ import {
   type SessionUser,
 } from './helpers';
 import { authorizeB2, uploadToB2 } from '../shared/b2';
+
+const ENQUIRY_STATUSES = ['New', 'Demo Booked', 'Contacted', 'Enrolled', 'Closed'] as const;
+
+async function nextRollNo(db: D1Database): Promise<string> {
+  const year = new Date().getUTCFullYear();
+  const prefix = `LI-${year}-`;
+  const rows = (await db.prepare(`SELECT roll_no FROM students WHERE roll_no LIKE ?`).bind(`${prefix}%`).all<{ roll_no: string }>()).results;
+  let maxSeq = 0;
+  for (const r of rows) {
+    const tail = r.roll_no.slice(prefix.length);
+    const n = Number.parseInt(tail, 10);
+    if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+  }
+  return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+}
 
 export function registerManageRoutes(
   app: Hono<{ Bindings: Env; Variables: { user: SessionUser | null } }>
@@ -295,7 +313,7 @@ export function registerManageRoutes(
       .first<{ campus_lat: number; campus_lng: number; geofence_radius_m: number }>();
 
     const id = uid('qr');
-    const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+    const code = generateSessionCode();
     await db
       .prepare(
         `INSERT INTO qr_sessions (id, batch_id, session_code, date, status, campus_lat, campus_lng, radius_m, started_at)
@@ -586,8 +604,7 @@ export function registerManageRoutes(
     const existingUser = await db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).bind(loginId).first();
     if (existingUser) return c.json({ error: `A student/user with mobile Login ID "${loginId}" already exists.` }, 409);
 
-    const count = (await db.prepare(`SELECT COUNT(*) as cnt FROM students`).first<{ cnt: number }>())?.cnt ?? 0;
-    const rollNo = `LI-2026-${String(count + 1).padStart(3, '0')}`;
+    const rollNo = await nextRollNo(db);
     const id = uid('stu');
     const studentEmail = String(body.email || '').trim().toLowerCase();
     const pEmail = String(body.parentEmail || '').trim().toLowerCase();
@@ -631,10 +648,29 @@ export function registerManageRoutes(
   app.put('/api/manage/students/:id', async (c) => {
     const db = c.env.DB;
     const stuId = c.req.param('id');
+    const existingStudent = await db.prepare(`SELECT id FROM students WHERE id = ?`).bind(stuId).first();
+    if (!existingStudent) return c.json({ error: 'Student not found.' }, 404);
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const cleanName = String(body.name || '').trim();
     const cleanEmail = String(body.email || '').trim().toLowerCase();
     const cleanPhone = String(body.phone || '').trim();
+    if (!cleanName || !cleanPhone) {
+      return c.json({ error: 'Student name and mobile number are required.' }, 400);
+    }
     const loginId = normalizeLoginId(cleanPhone);
+    if (loginId) {
+      const stuUser = await db
+        .prepare(`SELECT id FROM users WHERE linked_student_id = ? AND role = 'student'`)
+        .bind(stuId)
+        .first<{ id: string }>();
+      const conflict = await db
+        .prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`)
+        .bind(loginId)
+        .first<{ id: string }>();
+      if (conflict && conflict.id !== stuUser?.id) {
+        return c.json({ error: `Another account already uses mobile Login ID "${loginId}".` }, 409);
+      }
+    }
 
     await db
       .prepare(
@@ -642,7 +678,7 @@ export function registerManageRoutes(
          WHERE id = ?`
       )
       .bind(
-        String(body.name || '').trim(),
+        cleanName,
         cleanPhone,
         cleanEmail,
         String(body.parentName || '').trim(),
@@ -656,7 +692,7 @@ export function registerManageRoutes(
     if (loginId) {
       await db
         .prepare(`UPDATE users SET login_id = ?, email = ?, name = ?, phone = ? WHERE linked_student_id = ? AND role = 'student'`)
-        .bind(loginId, cleanEmail, String(body.name || '').trim(), cleanPhone, stuId)
+        .bind(loginId, cleanEmail, cleanName, cleanPhone, stuId)
         .run();
     }
 
@@ -725,19 +761,26 @@ export function registerManageRoutes(
     const db = c.env.DB;
     const user = c.get('user')!;
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!body.studentId || !body.batchId || !body.amount) {
-      return c.json({ error: 'studentId, batchId, and amount are required' }, 400);
+    const parsedAmount = Number(body.amount);
+    if (!body.studentId || !body.batchId || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return c.json({ error: 'studentId, batchId, and a positive amount are required' }, 400);
+    }
+    if (!(await db.prepare(`SELECT id FROM students WHERE id = ?`).bind(String(body.studentId)).first())) {
+      return c.json({ error: 'Student not found' }, 404);
+    }
+    if (!(await db.prepare(`SELECT id FROM batches WHERE id = ?`).bind(String(body.batchId)).first())) {
+      return c.json({ error: 'Batch not found' }, 404);
     }
     const id = uid('inv');
     const m = String(body.month || currentMonthISO());
     const dDate = String(body.dueDate || `${m}-20`);
     await db
       .prepare(`INSERT INTO fee_invoices (id, student_id, batch_id, title, month, amount, due_date, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'due')`)
-      .bind(id, String(body.studentId), String(body.batchId), String(body.title || 'Monthly Tuition Fee'), m, Number(body.amount), dDate)
+      .bind(id, String(body.studentId), String(body.batchId), String(body.title || 'Monthly Tuition Fee'), m, Math.round(parsedAmount), dDate)
       .run();
     await db
       .prepare(`INSERT INTO fee_audit_logs (id, invoice_id, action, previous_status, new_status, actor_name, actor_role, utr, note, created_at) VALUES (?, ?, 'created_invoice', NULL, 'due', ?, 'owner', NULL, ?, ?)`)
-      .bind(uid('aud'), id, user.name, `Created invoice Rs. ${body.amount}`, new Date().toISOString())
+      .bind(uid('aud'), id, user.name, `Created invoice Rs. ${Math.round(parsedAmount)}`, new Date().toISOString())
       .run();
     return c.json({ id }, 201);
   });
@@ -750,8 +793,9 @@ export function registerManageRoutes(
       .bind(c.req.param('id'))
       .first<{ id: string; student_id: string; student_name: string; parent_name: string; parent_phone: string; amount: number; status: string; utr: string | null; receipt_no: string | null }>();
     if (!inv) return c.json({ error: 'Invoice not found' }, 404);
+    if (inv.status === 'paid') return c.json({ error: 'Invoice is already verified and marked paid.' }, 409);
     const now = new Date().toISOString();
-    const receiptNo = inv.receipt_no || `RCPT-2026-${Math.floor(1100 + Math.random() * 8800)}`;
+    const receiptNo = inv.receipt_no || generateReceiptNo();
 
     await db
       .prepare(`UPDATE fee_invoices SET status = 'paid', verified_at = ?, verified_by = ?, receipt_no = ?, rejection_reason = NULL, payment_method = COALESCE(payment_method, 'UPI') WHERE id = ?`)
@@ -775,6 +819,7 @@ export function registerManageRoutes(
       .bind(c.req.param('id'))
       .first<{ id: string; student_id: string; status: string; utr: string | null; amount: number }>();
     if (!inv) return c.json({ error: 'Invoice not found' }, 404);
+    if (inv.status === 'paid') return c.json({ error: 'Cannot reject an invoice that is already paid.' }, 409);
     const now = new Date().toISOString();
     const rejectionReason = String(body.reason || 'UTR could not be matched in bank statement');
 
@@ -801,7 +846,7 @@ export function registerManageRoutes(
     if (!inv) return c.json({ error: 'Invoice not found' }, 404);
 
     const now = new Date().toISOString();
-    const receiptNo = body.status === 'paid' ? inv.receipt_no || `RCPT-2026-${Math.floor(1100 + Math.random() * 8800)}` : inv.receipt_no;
+    const receiptNo = body.status === 'paid' ? inv.receipt_no || generateReceiptNo() : inv.receipt_no;
     await db
       .prepare(`UPDATE fee_invoices SET status = ?, receipt_no = ?, verified_at = ?, verified_by = ? WHERE id = ?`)
       .bind(body.status, receiptNo, body.status === 'paid' ? now : null, body.status === 'paid' ? user.name : null, inv.id)
@@ -861,9 +906,16 @@ export function registerManageRoutes(
   app.post('/api/manage/tests', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     if (!body.title || !body.batchId || !body.subject) return c.json({ error: 'title, batchId, and subject are required' }, 400);
+    if (!(await c.env.DB.prepare(`SELECT id FROM batches WHERE id = ?`).bind(String(body.batchId)).first())) {
+      return c.json({ error: 'Batch not found' }, 404);
+    }
+    const parsedMax = body.maxMarks === undefined || body.maxMarks === '' ? 50 : Number(body.maxMarks);
+    if (!Number.isFinite(parsedMax) || parsedMax <= 0) {
+      return c.json({ error: 'maxMarks must be a positive number' }, 400);
+    }
     const id = uid('tst');
     await c.env.DB.prepare(`INSERT INTO tests (id, title, batch_id, subject, test_date, max_marks, status, published_at) VALUES (?, ?, ?, ?, ?, ?, 'draft', NULL)`)
-      .bind(id, String(body.title).trim(), String(body.batchId), String(body.subject).trim(), String(body.testDate || todayISO()), Number(body.maxMarks) || 50)
+      .bind(id, String(body.title).trim(), String(body.batchId), String(body.subject).trim(), String(body.testDate || todayISO()), parsedMax)
       .run();
     return c.json({ id }, 201);
   });
@@ -871,11 +923,16 @@ export function registerManageRoutes(
   app.put('/api/manage/tests/:id/marks', async (c) => {
     const db = c.env.DB;
     const testId = c.req.param('id');
+    const test = await db.prepare(`SELECT id, max_marks FROM tests WHERE id = ?`).bind(testId).first<{ id: string; max_marks: number }>();
+    if (!test) return c.json({ error: 'Test not found' }, 404);
     const body = (await c.req.json().catch(() => ({}))) as { entries?: Array<{ studentId: string; marks: number | string | null; absent?: boolean; remarks?: string }> };
     if (!Array.isArray(body.entries)) return c.json({ error: 'entries array required' }, 400);
     for (const entry of body.entries) {
+      const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null || entry.marks === undefined ? null : Number(entry.marks);
+      if (marksVal !== null && (!Number.isFinite(marksVal) || marksVal < 0 || marksVal > test.max_marks)) {
+        return c.json({ error: `Marks must be between 0 and ${test.max_marks}.` }, 400);
+      }
       const existing = await db.prepare(`SELECT id FROM test_marks WHERE test_id = ? AND student_id = ?`).bind(testId, entry.studentId).first<{ id: string }>();
-      const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null ? null : Number(entry.marks);
       if (existing) {
         await db.prepare(`UPDATE test_marks SET marks = ?, absent = ?, remarks = ? WHERE id = ?`).bind(marksVal, entry.absent ? 1 : 0, String(entry.remarks || ''), existing.id).run();
       } else {
@@ -891,14 +948,21 @@ export function registerManageRoutes(
     const test = await db
       .prepare(`SELECT t.*, b.name as batch_name FROM tests t JOIN batches b ON b.id = t.batch_id WHERE t.id = ?`)
       .bind(testId)
-      .first<{ id: string; title: string; subject: string; max_marks: number }>();
+      .first<{ id: string; title: string; subject: string; max_marks: number; status: string }>();
     if (!test) return c.json({ error: 'Test not found' }, 404);
+    if (test.status === 'published') return c.json({ error: 'Test is already published.' }, 409);
+    if (!Number.isFinite(test.max_marks) || test.max_marks <= 0) {
+      return c.json({ error: 'Cannot publish test with invalid max marks.' }, 400);
+    }
 
     const body = (await c.req.json().catch(() => ({}))) as { entries?: Array<{ studentId: string; marks: number | string | null; absent?: boolean; remarks?: string }> };
     if (Array.isArray(body.entries)) {
       for (const entry of body.entries) {
+        const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null || entry.marks === undefined ? null : Number(entry.marks);
+        if (marksVal !== null && (!Number.isFinite(marksVal) || marksVal < 0 || marksVal > test.max_marks)) {
+          return c.json({ error: `Marks must be between 0 and ${test.max_marks}.` }, 400);
+        }
         const existing = await db.prepare(`SELECT id FROM test_marks WHERE test_id = ? AND student_id = ?`).bind(test.id, entry.studentId).first<{ id: string }>();
-        const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null ? null : Number(entry.marks);
         if (existing) {
           await db.prepare(`UPDATE test_marks SET marks = ?, absent = ?, remarks = ? WHERE id = ?`).bind(marksVal, entry.absent ? 1 : 0, String(entry.remarks || ''), existing.id).run();
         } else {
@@ -1113,6 +1177,11 @@ export function registerManageRoutes(
 
   app.put('/api/manage/enquiries/:id', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, string>;
+    if (!body.status || !(ENQUIRY_STATUSES as readonly string[]).includes(String(body.status))) {
+      return c.json({ error: 'Invalid enquiry status' }, 400);
+    }
+    const existing = await c.env.DB.prepare(`SELECT id FROM enquiries WHERE id = ?`).bind(c.req.param('id')).first();
+    if (!existing) return c.json({ error: 'Enquiry not found' }, 404);
     await c.env.DB.prepare(`UPDATE enquiries SET status = ?, demo_date = ?, notes = ? WHERE id = ?`)
       .bind(body.status, body.demoDate || null, body.notes || '', c.req.param('id'))
       .run();
@@ -1141,21 +1210,34 @@ export function registerManageRoutes(
     const enq = await db.prepare(`SELECT * FROM enquiries WHERE id = ?`).bind(c.req.param('id')).first<{ id: string; name: string; phone: string; email: string }>();
     if (!enq) return c.json({ error: 'Enquiry not found' }, 404);
     const body = (await c.req.json().catch(() => ({}))) as { batchId?: string };
-    const batchId = body.batchId || 'b1';
-    const count = (await db.prepare(`SELECT COUNT(*) as cnt FROM students`).first<{ cnt: number }>())?.cnt ?? 0;
-    const rollNo = `LI-2026-${String(count + 1).padStart(3, '0')}`;
-    const stuId = uid('stu');
+    const requestedBatchId = String(body.batchId || '');
+    const batch = requestedBatchId
+      ? await db.prepare(`SELECT id FROM batches WHERE id = ?`).bind(requestedBatchId).first<{ id: string }>()
+      : await db.prepare(`SELECT id FROM batches WHERE status = 'Active' ORDER BY start_time ASC LIMIT 1`).first<{ id: string }>();
+    if (!batch) return c.json({ error: 'Valid batchId is required to enroll this enquiry.' }, 400);
     const loginId = normalizeLoginId(enq.phone);
+    if (loginId) {
+      const existingUser = await db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).bind(loginId).first();
+      if (existingUser) {
+        return c.json({ error: `A student/user with mobile Login ID "${loginId}" already exists.` }, 409);
+      }
+    }
+    const rollNo = await nextRollNo(db);
+    const stuId = uid('stu');
+    const sEmail = (enq.email || '').trim().toLowerCase();
     await db
       .prepare(`INSERT INTO students (id, roll_no, name, phone, email, join_date, status, parent_name, parent_phone, parent_email) VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)`)
-      .bind(stuId, rollNo, enq.name, enq.phone, (enq.email || '').toLowerCase(), todayISO(), `${enq.name} (Guardian)`, enq.phone, '')
+      .bind(stuId, rollNo, enq.name, enq.phone, sEmail, todayISO(), `${enq.name} (Guardian)`, enq.phone, '')
       .run();
-    await db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).bind(stuId, batchId).run();
-    await db.prepare(`INSERT OR IGNORE INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id) VALUES (?, ?, ?, ?, 1, 'student', ?, ?, ?)`)
-      .bind(uid('u'), loginId, (enq.email || '').toLowerCase(), hashPassword('laasya123'), enq.name, enq.phone, stuId)
-      .run();
+    await db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).bind(stuId, batch.id).run();
+    if (loginId) {
+      await db
+        .prepare(`INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id) VALUES (?, ?, ?, ?, 1, 'student', ?, ?, ?)`)
+        .bind(uid('u'), loginId, sEmail, hashPassword('laasya123'), enq.name.trim(), enq.phone.trim(), stuId)
+        .run();
+    }
     await db.prepare(`UPDATE enquiries SET status = 'Enrolled' WHERE id = ?`).bind(enq.id).run();
-    return c.json({ ok: true, studentId: stuId, rollNo });
+    return c.json({ ok: true, studentId: stuId, rollNo, loginId: loginId || undefined });
   });
 
   // Reports
@@ -1169,6 +1251,9 @@ export function registerManageRoutes(
   });
 
   app.post('/api/manage/reports/:studentId/remark', async (c) => {
+    if (!(await c.env.DB.prepare(`SELECT id FROM students WHERE id = ?`).bind(c.req.param('studentId')).first())) {
+      return c.json({ error: 'Student not found' }, 404);
+    }
     const body = (await c.req.json().catch(() => ({}))) as { month?: string; teacherRemark?: string };
     const m = body.month || currentMonthISO();
     await c.env.DB.prepare(
@@ -1218,7 +1303,15 @@ export function registerManageRoutes(
   });
 
   app.delete('/api/manage/teachers/:id', async (c) => {
-    await c.env.DB.prepare(`DELETE FROM teachers WHERE id = ?`).bind(c.req.param('id')).run();
+    const teacher = await c.env.DB.prepare(`SELECT id, phone, email FROM teachers WHERE id = ?`)
+      .bind(c.req.param('id'))
+      .first<{ id: string; phone: string; email: string }>();
+    if (!teacher) return c.json({ error: 'Teacher not found' }, 404);
+    await c.env.DB.prepare(`DELETE FROM teachers WHERE id = ?`).bind(teacher.id).run();
+    const loginId = normalizeLoginId(teacher.phone || teacher.email || teacher.id);
+    if (loginId) {
+      await c.env.DB.prepare(`DELETE FROM users WHERE role = 'teacher' AND LOWER(login_id) = LOWER(?)`).bind(loginId).run();
+    }
     return c.json({ ok: true });
   });
 
@@ -1272,6 +1365,19 @@ export function registerManageRoutes(
         ? body.resend_api_key.trim()
         : String(current.resend_api_key || '');
 
+    const campusLat = body.campus_lat !== undefined && body.campus_lat !== '' ? Number(body.campus_lat) : Number(current.campus_lat ?? 14.7245);
+    const campusLng = body.campus_lng !== undefined && body.campus_lng !== '' ? Number(body.campus_lng) : Number(current.campus_lng ?? 78.7322);
+    const geofenceRadiusM = body.geofence_radius_m !== undefined && body.geofence_radius_m !== '' ? Number(body.geofence_radius_m) : Number(current.geofence_radius_m ?? 150);
+    if (!Number.isFinite(campusLat) || campusLat < -90 || campusLat > 90) {
+      return c.json({ error: 'campus_lat must be a number between -90 and 90.' }, 400);
+    }
+    if (!Number.isFinite(campusLng) || campusLng < -180 || campusLng > 180) {
+      return c.json({ error: 'campus_lng must be a number between -180 and 180.' }, 400);
+    }
+    if (!Number.isFinite(geofenceRadiusM) || geofenceRadiusM <= 0) {
+      return c.json({ error: 'geofence_radius_m must be a positive number.' }, 400);
+    }
+
     await db
       .prepare(
         `UPDATE institute_settings
@@ -1290,9 +1396,9 @@ export function registerManageRoutes(
         String(body.upi_id ?? current.upi_id ?? ''),
         String(body.brand_color ?? current.brand_color ?? '#1E3A5F'),
         body.logo_data_url !== undefined ? (body.logo_data_url ? String(body.logo_data_url) : null) : current.logo_data_url ? String(current.logo_data_url) : null,
-        Number(body.campus_lat ?? current.campus_lat ?? 14.7245),
-        Number(body.campus_lng ?? current.campus_lng ?? 78.7322),
-        Number(body.geofence_radius_m ?? current.geofence_radius_m ?? 150),
+        campusLat,
+        campusLng,
+        Math.round(geofenceRadiusM),
         body.whatsapp_connected !== undefined ? (body.whatsapp_connected ? 1 : 0) : Number(current.whatsapp_connected ?? 0),
         String(body.whatsapp_number ?? current.whatsapp_number ?? ''),
         String(body.admin_email ?? current.admin_email ?? 'official@zenstro.in').trim(),
@@ -1300,8 +1406,16 @@ export function registerManageRoutes(
         String(body.resend_from_email ?? current.resend_from_email ?? 'Laasya Innovations <onboarding@resend.dev>').trim()
       )
       .run();
-    const updated = await db.prepare(`SELECT * FROM institute_settings WHERE id = 1`).first();
-    return c.json({ settings: updated });
+    const updated = (await db.prepare(`SELECT * FROM institute_settings WHERE id = 1`).first<Record<string, unknown>>()) || {};
+    const effectiveKey = String(updated.resend_api_key || '') || c.env.RESEND_API_KEY || '';
+    return c.json({
+      settings: {
+        ...updated,
+        resend_api_key: '',
+        has_resend_api_key: Boolean(effectiveKey),
+        resend_api_key_masked: effectiveKey ? `${effectiveKey.slice(0, 6)}...${effectiveKey.slice(-4)}` : '',
+      },
+    });
   });
 
   app.post('/api/manage/settings/test-email', async (c) => {
@@ -1311,7 +1425,7 @@ export function registerManageRoutes(
       to: settings.admin_email,
       subject: `${settings.name} - Test Email Verification`,
       text: `${settings.name}\n${settings.address}\nPhone: ${settings.phone}\n\nYour Resend email configuration is working.`,
-      html: `<p><strong>${settings.name}</strong><br/>${settings.address}<br/>Phone: ${settings.phone}</p><p>Your Resend email configuration is working.</p>`,
+      html: `<p><strong>${escapeHtml(settings.name)}</strong><br/>${escapeHtml(settings.address)}<br/>Phone: ${escapeHtml(settings.phone)}</p><p>Your Resend email configuration is working.</p>`,
       purpose: 'test_email',
     });
     return c.json(result);
@@ -1320,8 +1434,12 @@ export function registerManageRoutes(
   app.post('/api/manage/storage/test', async (c) => {
     const b2 = getB2Config(c.env);
     if (!b2) return c.json({ ok: false, error: 'Backblaze B2 credentials not configured' }, 400);
-    const auth = await authorizeB2(b2);
-    return c.json({ ok: true, bucketName: b2.bucketName, apiUrl: auth.apiUrl });
+    try {
+      const auth = await authorizeB2(b2);
+      return c.json({ ok: true, bucketName: b2.bucketName, apiUrl: auth.apiUrl });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : 'B2 error' }, 500);
+    }
   });
 
   app.post('/api/manage/storage/backup', async (c) => {
@@ -1338,8 +1456,12 @@ export function registerManageRoutes(
     };
     const bytes = new TextEncoder().encode(JSON.stringify(snapshot, null, 2));
     const fileName = `backups/snapshot_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
-    const uploaded = await uploadToB2(b2, { fileName, contentType: 'application/json', bytes });
-    return c.json({ ok: true, ...uploaded });
+    try {
+      const uploaded = await uploadToB2(b2, { fileName, contentType: 'application/json', bytes });
+      return c.json({ ok: true, ...uploaded });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : 'B2 backup error' }, 500);
+    }
   });
 
   // WhatsApp & Billing
@@ -1365,13 +1487,20 @@ export function registerManageRoutes(
 
   app.post('/api/manage/billing/checkout', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!body.planName || !body.amount) return c.json({ error: 'planName and amount are required' }, 400);
+    const parsedAmount = Number(body.amount);
+    const cycle = String(body.billingCycle || 'monthly');
+    if (!body.planName || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return c.json({ error: 'planName and a positive amount are required' }, 400);
+    }
+    if (cycle !== 'monthly' && cycle !== 'annual') {
+      return c.json({ error: 'billingCycle must be monthly or annual' }, 400);
+    }
     const txRef = `PAY-LAASYA-${Date.now().toString().slice(-6)}`;
     const id = uid('bill');
     await c.env.DB.prepare(`INSERT INTO billing_invoices (id, plan_name, billing_cycle, amount, payment_method, transaction_ref, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'Paid', ?)`)
-      .bind(id, String(body.planName), String(body.billingCycle || 'monthly'), Number(body.amount), String(body.paymentMethod || 'UPI'), txRef, new Date().toISOString())
+      .bind(id, String(body.planName), cycle, Math.round(parsedAmount), String(body.paymentMethod || 'UPI'), txRef, new Date().toISOString())
       .run();
-    await c.env.DB.prepare(`UPDATE institute_settings SET active_plan = ?, billing_cycle = ? WHERE id = 1`).bind(String(body.planName), String(body.billingCycle || 'monthly')).run();
+    await c.env.DB.prepare(`UPDATE institute_settings SET active_plan = ?, billing_cycle = ? WHERE id = 1`).bind(String(body.planName), cycle).run();
     return c.json({ id, transactionRef: txRef, activePlan: body.planName }, 201);
   });
 }

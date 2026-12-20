@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { QrCode, Users, CheckCircle2, XCircle, MapPin } from 'lucide-react';
-import { apiFetch, formatDateTime } from '../../lib/api';
+import { apiFetch, formatDateTime, localTodayISO } from '../../lib/api';
 import { Button, Card, PageHeader, StatusBadge } from '../../components/UI';
 
 interface BatchSummary {
@@ -52,7 +52,7 @@ interface RegisterRow {
 
 export function OwnerAttendance() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(() => localTodayISO());
   const [batchFilter, setBatchFilter] = useState('');
   const [batches, setBatches] = useState<BatchSummary[]>([]);
   const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([]);
@@ -90,12 +90,14 @@ export function OwnerAttendance() {
     setBusy(true);
     setFeedback('');
     try {
-      await apiFetch('/api/manage/attendance/qr/start', {
+      const res = await apiFetch<{ alreadyActive?: boolean }>('/api/manage/attendance/qr/start', {
         method: 'POST',
         body: JSON.stringify({ batchId, date }),
       });
       await load();
-      setFeedback('Live QR attendance session started.');
+      setFeedback(res.alreadyActive ? 'Live QR session is already active for this batch.' : 'Live QR attendance session started.');
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to start QR session.');
     } finally {
       setBusy(false);
     }
@@ -114,6 +116,8 @@ export function OwnerAttendance() {
           ? `Simulated ${res.simulatedCount} student scan(s). ${res.remainingUnscanned} remaining.`
           : 'All enrolled students in this batch have already scanned.'
       );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to simulate scan.');
     } finally {
       setBusy(false);
     }
@@ -130,17 +134,23 @@ export function OwnerAttendance() {
       setFeedback(
         `Session closed. ${res.markedAbsentCount} unscanned student(s) marked absent and parent alerts queued.`
       );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to close QR session.');
     } finally {
       setBusy(false);
     }
   }
 
   async function markManual(batchId: string, studentId: string, status: 'present' | 'absent' | 'late') {
-    await apiFetch('/api/manage/attendance/manual', {
-      method: 'POST',
-      body: JSON.stringify({ batchId, studentId, date, status }),
-    });
-    await load();
+    try {
+      await apiFetch('/api/manage/attendance/manual', {
+        method: 'POST',
+        body: JSON.stringify({ batchId, studentId, date, status }),
+      });
+      await load();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to mark attendance.');
+    }
   }
 
   return (

@@ -26,7 +26,7 @@ export function createStudentRouter(db: DatabaseSync): Router {
       res.status(403).json({ error: 'Access denied: students cannot view other student profiles.' });
       return;
     }
-    res.redirect('/api/student/profile');
+    res.redirect('/api/student/home');
   });
 
   // Strictly block any peer directory lookup
@@ -116,7 +116,7 @@ export function createStudentRouter(db: DatabaseSync): Router {
                ORDER BY sn.created_at DESC`
             )
             .all(...batchIds)
-        : [];
+        : db.prepare(`SELECT sn.*, NULL as batch_name FROM study_notes sn WHERE sn.batch_id IS NULL ORDER BY sn.created_at DESC`).all();
 
     const notices =
       batchIds.length > 0
@@ -281,12 +281,27 @@ export function createStudentRouter(db: DatabaseSync): Router {
       res.status(401).json({ error: 'Student not found' });
       return;
     }
+    const homeworkId = String(req.params.homeworkId);
+    const hw = db
+      .prepare(`SELECT id, batch_id FROM homework WHERE id = ?`)
+      .get(homeworkId) as { id: string; batch_id: string } | undefined;
+    if (!hw) {
+      res.status(404).json({ error: 'Homework assignment not found.' });
+      return;
+    }
+    const enrolled = db
+      .prepare(`SELECT 1 FROM student_batches WHERE student_id = ? AND batch_id = ?`)
+      .get(studentId, hw.batch_id);
+    if (!enrolled) {
+      res.status(403).json({ error: 'Access denied: you are not enrolled in this batch.' });
+      return;
+    }
     const { note } = req.body ?? {};
     db.prepare(
       `INSERT INTO homework_submissions (homework_id, student_id, status, note, submitted_at)
        VALUES (?, ?, 'submitted', ?, ?)
        ON CONFLICT(homework_id, student_id) DO UPDATE SET status = 'submitted', note = excluded.note, submitted_at = excluded.submitted_at`
-    ).run(String(req.params.homeworkId), studentId, String(note || 'Completed'), new Date().toISOString());
+    ).run(homeworkId, studentId, String(note || 'Completed'), new Date().toISOString());
     res.json({ ok: true });
   });
 
@@ -379,7 +394,7 @@ export function createParentRouter(db: DatabaseSync): Router {
                ORDER BY n.created_at DESC`
             )
             .all(...batchIds)
-        : [];
+        : db.prepare(`SELECT n.*, NULL as batch_name FROM notices n WHERE n.batch_id IS NULL ORDER BY n.created_at DESC`).all();
 
     const homework =
       batchIds.length > 0
@@ -448,6 +463,10 @@ export function createParentRouter(db: DatabaseSync): Router {
     }
     if (!verifyLinkedChild(parentId, inv.student_id)) {
       res.status(403).json({ error: 'Access denied: invoice does not belong to your child.' });
+      return;
+    }
+    if (inv.status === 'paid') {
+      res.status(409).json({ error: 'This invoice is already paid and verified.' });
       return;
     }
 

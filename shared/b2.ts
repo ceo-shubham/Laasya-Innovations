@@ -43,6 +43,10 @@ export async function resolveBucketId(cfg: B2Config, auth: B2AuthResponse): Prom
     },
     body: JSON.stringify({ accountId: auth.accountId, bucketName: cfg.bucketName }),
   });
+  if (!listRes.ok) {
+    const msg = await listRes.text().catch(() => '');
+    throw new Error(`B2 list_buckets failed (${listRes.status}): ${msg}`);
+  }
   const listJson = (await listRes.json()) as { buckets?: Array<{ bucketId: string; bucketName: string }> };
   const found = listJson.buckets?.find((b) => b.bucketName === cfg.bucketName);
   if (found) return found.bucketId;
@@ -59,6 +63,10 @@ export async function resolveBucketId(cfg: B2Config, auth: B2AuthResponse): Prom
       bucketType: 'allPrivate',
     }),
   });
+  if (!createRes.ok) {
+    const msg = await createRes.text().catch(() => '');
+    throw new Error(`B2 create_bucket failed (${createRes.status}): ${msg}`);
+  }
   const created = (await createRes.json()) as { bucketId?: string };
   if (!created.bucketId) {
     throw new Error('Could not resolve or create B2 bucket');

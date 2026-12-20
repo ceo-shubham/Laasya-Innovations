@@ -25,6 +25,7 @@ export function OwnerEnquiries() {
   const [convertModal, setConvertModal] = useState<Enquiry | null>(null);
   const [convertBatchId, setConvertBatchId] = useState('');
   const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
@@ -72,26 +73,40 @@ export function OwnerEnquiries() {
   async function handleConvert(e: React.FormEvent) {
     e.preventDefault();
     if (!convertModal) return;
-    const res = await apiFetch<{ rollNo: string }>(`/api/manage/enquiries/${convertModal.id}/convert`, {
-      method: 'POST',
-      body: JSON.stringify({ batchId: convertBatchId }),
-    });
-    setFeedback(`Enrolled ${convertModal.name} as student (${res.rollNo}).`);
-    setConvertModal(null);
-    await load();
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{ rollNo: string; loginId?: string }>(`/api/manage/enquiries/${convertModal.id}/convert`, {
+        method: 'POST',
+        body: JSON.stringify({ batchId: convertBatchId }),
+      });
+      setFeedback(
+        `Enrolled ${convertModal.name} as student (${res.rollNo})${res.loginId ? `, Login ID: ${res.loginId}` : ''}.`
+      );
+      setConvertModal(null);
+      await load();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to convert enquiry.');
+      setConvertModal(null);
+    }
   }
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    await apiFetch('/api/manage/enquiries', {
-      method: 'POST',
-      body: JSON.stringify({ name, phone, courses, preferredTiming, demoDate: demoDate || null, notes }),
-    });
-    setAddOpen(false);
-    setName('');
-    setPhone('');
-    setNotes('');
-    await load();
+    setErrorMsg('');
+    try {
+      await apiFetch('/api/manage/enquiries', {
+        method: 'POST',
+        body: JSON.stringify({ name, phone, courses, preferredTiming, demoDate: demoDate || null, notes }),
+      });
+      setAddOpen(false);
+      setName('');
+      setPhone('');
+      setNotes('');
+      await load();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save enquiry.');
+      setAddOpen(false);
+    }
   }
 
   const publicLink = `${window.location.origin}/enquire`;
@@ -131,6 +146,11 @@ export function OwnerEnquiries() {
       {feedback && (
         <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
           {feedback}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-md border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+          {errorMsg}
         </div>
       )}
 

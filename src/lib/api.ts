@@ -129,6 +129,14 @@ export function formatDate(iso: string | null | undefined): string {
   });
 }
 
+export function localTodayISO(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 export function applyBrandTheme(color: string | undefined | null): void {
   const valid = color && /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#1E3A5F';
   document.documentElement.style.setProperty('--brand-primary', valid);

@@ -24,13 +24,26 @@ export function normalizeLoginId(raw: string): string {
 }
 
 export function hashPassword(password: string): string {
-  const salt = 'laasya-innovations-v1';
-  return crypto.scryptSync(password, salt, 32).toString('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 32).toString('hex');
+  return `scrypt$${salt}$${derived}`;
 }
 
-export function verifyPassword(password: string, hash: string): boolean {
-  const derived = hashPassword(password);
-  return crypto.timingSafeEqual(Buffer.from(derived, 'hex'), Buffer.from(hash, 'hex'));
+export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || typeof storedHash !== 'string') return false;
+  if (storedHash.startsWith('scrypt$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3 || !parts[1] || !parts[2]) return false;
+    const derived = crypto.scryptSync(password, parts[1], 32);
+    const expected = Buffer.from(parts[2], 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+  // Legacy static-salt hash support so existing D1 passwords continue to work
+  const derived = crypto.scryptSync(password, 'laasya-innovations-v1', 32);
+  const expected = Buffer.from(storedHash, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
 }
 
 export function uid(prefix: string): string {

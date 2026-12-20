@@ -15,10 +15,13 @@ import {
   buildStudentTestRows,
   createAlert,
   createSession,
+  escapeHtml,
+  generateOtpCode,
   getB2Config,
   getSessionUser,
   parseCookies,
   recordWhatsApp,
+  safeEqualString,
   sendResendEmail,
   sessionCookieHeader,
   type Env,
@@ -211,7 +214,7 @@ app.post('/api/auth/forgot-password', async (c) => {
     .prepare(`SELECT name, address, phone, hours, admin_email FROM institute_settings WHERE id = 1`)
     .first<{ name: string; address: string; phone: string; hours: string; admin_email: string }>())!;
 
-  const otpCode = String(Math.floor(100000 + Math.random() * 900000));
+  const otpCode = generateOtpCode();
   const now = new Date();
   const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
   await db.prepare(`UPDATE password_reset_otps SET used = 1 WHERE user_id = ? AND used = 0`).bind(user.id).run();
@@ -237,7 +240,7 @@ app.post('/api/auth/forgot-password', async (c) => {
         to: user.email.trim(),
         subject: `${settings.name} - Password Reset OTP`,
         text: studentEmailBody,
-        html: `<p><strong>${settings.name}</strong><br/>${settings.address}<br/>Phone: ${settings.phone}</p><p>Hello ${user.name},</p><p>Your Forgot Password OTP is: <strong>${otpCode}</strong> (valid for 15 minutes).</p>`,
+        html: `<p><strong>${escapeHtml(settings.name)}</strong><br/>${escapeHtml(settings.address)}<br/>Phone: ${escapeHtml(settings.phone)}</p><p>Hello ${escapeHtml(user.name)},</p><p>Your Forgot Password OTP is: <strong>${escapeHtml(otpCode)}</strong> (valid for 15 minutes).</p>`,
         purpose: 'student_forgot_password',
       });
 
@@ -245,7 +248,7 @@ app.post('/api/auth/forgot-password', async (c) => {
         to: settings.admin_email,
         subject: `${settings.name} - Student Password Reset OTP (${user.name})`,
         text: `Student ${user.name} (${user.phone}) requested a password reset OTP: ${otpCode}. Also sent to ${user.email.trim()}.`,
-        html: `<p><strong>${settings.name}</strong></p><p>Student <strong>${user.name}</strong> (Mobile: ${user.phone}) requested a password reset.</p><p>OTP: <strong>${otpCode}</strong> (also emailed to ${user.email.trim()}).</p>`,
+        html: `<p><strong>${escapeHtml(settings.name)}</strong></p><p>Student <strong>${escapeHtml(user.name)}</strong> (Mobile: ${escapeHtml(user.phone)}) requested a password reset.</p><p>OTP: <strong>${escapeHtml(otpCode)}</strong> (also emailed to ${escapeHtml(user.email.trim())}).</p>`,
         purpose: 'admin_student_otp_copy',
       });
 
@@ -273,7 +276,7 @@ app.post('/api/auth/forgot-password', async (c) => {
       to: settings.admin_email,
       subject: `${settings.name} - ${user.role === 'teacher' ? 'Teacher' : 'Admin'} Password Reset OTP`,
       text: adminBody,
-      html: `<p><strong>${settings.name}</strong><br/>${settings.address}<br/>Phone: ${settings.phone}<br/>${settings.hours}</p><hr/><p><strong>Role:</strong> ${user.role.toUpperCase()}<br/><strong>Account:</strong> ${user.name} (ID: ${user.login_id})</p><p><strong>Password Reset OTP:</strong> <span style="font-size:18px;letter-spacing:2px;">${otpCode}</span></p><p>Valid for 15 minutes.</p>`,
+      html: `<p><strong>${escapeHtml(settings.name)}</strong><br/>${escapeHtml(settings.address)}<br/>Phone: ${escapeHtml(settings.phone)}<br/>${escapeHtml(settings.hours)}</p><hr/><p><strong>Role:</strong> ${escapeHtml(user.role.toUpperCase())}<br/><strong>Account:</strong> ${escapeHtml(user.name)} (ID: ${escapeHtml(user.login_id)})</p><p><strong>Password Reset OTP:</strong> <span style="font-size:18px;letter-spacing:2px;">${escapeHtml(otpCode)}</span></p><p>Valid for 15 minutes.</p>`,
       purpose: `${user.role}_forgot_password`,
     });
 
@@ -310,7 +313,7 @@ app.post('/api/auth/reset-with-otp', async (c) => {
     .bind(user.id)
     .first<{ id: string; otp_code: string; expires_at: string }>();
 
-  if (!row || row.otp_code !== otp) return c.json({ error: 'Invalid OTP code.' }, 400);
+  if (!row || !safeEqualString(row.otp_code, otp)) return c.json({ error: 'Invalid OTP code.' }, 400);
   if (new Date(row.expires_at).getTime() < Date.now()) return c.json({ error: 'OTP has expired. Please request a new one.' }, 400);
 
   await db.prepare(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`).bind(hashPassword(newPassword), user.id).run();
@@ -337,9 +340,12 @@ app.post('/api/auth/demo-switch', async (c) => {
 });
 
 app.post('/api/auth/logout', async (c) => {
+  const authHeader = c.req.header('Authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const cookies = parseCookies(c.req.header('Cookie') || undefined);
-  if (cookies.laasya_session) {
-    await c.env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(cookies.laasya_session).run();
+  const tokens = [bearer, cookies.laasya_session].filter((t): t is string => Boolean(t));
+  for (const token of tokens) {
+    await c.env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(token).run();
   }
   c.header('Set-Cookie', sessionCookieHeader('', 0));
   return c.json({ ok: true });
@@ -351,12 +357,29 @@ app.get('/api/files/:key{.+}', async (c) => {
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   const b2 = getB2Config(c.env);
   if (!b2) return c.json({ error: 'Storage not configured' }, 500);
-  const fileKey = c.req.param('key');
-  const upstream = await downloadFromB2(b2, fileKey);
-  if (!upstream.ok) return c.json({ error: 'File not found in storage' }, upstream.status as 404);
+  const fileKey = String(c.req.param('key') || '').replace(/\\/g, '/');
+  if (!fileKey || fileKey.startsWith('/') || fileKey.split('/').some((seg) => seg === '..' || seg === '.')) {
+    return c.json({ error: 'Invalid file key' }, 400);
+  }
+  if (fileKey.startsWith('backups/') && user.role !== 'owner') {
+    return c.json({ error: 'Access denied' }, 403);
+  }
+  if (!fileKey.startsWith('materials/') && user.role !== 'owner' && user.role !== 'teacher') {
+    return c.json({ error: 'Access denied' }, 403);
+  }
+  let upstream: Response;
+  try {
+    upstream = await downloadFromB2(b2, fileKey);
+  } catch {
+    return c.json({ error: 'Storage download failed' }, 502);
+  }
+  if (!upstream.ok) {
+    const status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
+    return c.json({ error: 'File not found in storage' }, status as 404);
+  }
   const headers = new Headers();
   headers.set('Content-Type', upstream.headers.get('Content-Type') || 'application/octet-stream');
-  const baseName = fileKey.split('/').pop() || 'attachment';
+  const baseName = (fileKey.split('/').pop() || 'attachment').replace(/[^a-zA-Z0-9._-]/g, '_');
   headers.set('Content-Disposition', `inline; filename="${baseName}"`);
   return new Response(upstream.body, { status: 200, headers });
 });
@@ -459,7 +482,7 @@ app.get('/api/student/home', async (c) => {
             .bind(...batchIds)
             .all()
         ).results
-      : [];
+      : (await db.prepare(`SELECT sn.*, NULL as batch_name FROM study_notes sn WHERE sn.batch_id IS NULL ORDER BY sn.created_at DESC`).all()).results;
 
   const notices =
     batchIds.length > 0
@@ -560,14 +583,27 @@ app.post('/api/student/scan', async (c) => {
 });
 
 app.post('/api/student/homework/:homeworkId/submit', async (c) => {
+  const db = c.env.DB;
   const studentId = c.get('user')!.linkedStudentId;
   if (!studentId) return c.json({ error: 'Student not found' }, 401);
+  const homeworkId = c.req.param('homeworkId');
+  const hw = await db
+    .prepare(`SELECT id, batch_id FROM homework WHERE id = ?`)
+    .bind(homeworkId)
+    .first<{ id: string; batch_id: string }>();
+  if (!hw) return c.json({ error: 'Homework assignment not found.' }, 404);
+  const enrolled = await db
+    .prepare(`SELECT 1 FROM student_batches WHERE student_id = ? AND batch_id = ?`)
+    .bind(studentId, hw.batch_id)
+    .first();
+  if (!enrolled) return c.json({ error: 'Access denied: you are not enrolled in this batch.' }, 403);
   const body = (await c.req.json().catch(() => ({}))) as { note?: string };
-  await c.env.DB.prepare(
-    `INSERT INTO homework_submissions (homework_id, student_id, status, note, submitted_at) VALUES (?, ?, 'submitted', ?, ?)
-     ON CONFLICT(homework_id, student_id) DO UPDATE SET status = 'submitted', note = excluded.note, submitted_at = excluded.submitted_at`
-  )
-    .bind(c.req.param('homeworkId'), studentId, String(body.note || 'Completed'), new Date().toISOString())
+  await db
+    .prepare(
+      `INSERT INTO homework_submissions (homework_id, student_id, status, note, submitted_at) VALUES (?, ?, 'submitted', ?, ?)
+       ON CONFLICT(homework_id, student_id) DO UPDATE SET status = 'submitted', note = excluded.note, submitted_at = excluded.submitted_at`
+    )
+    .bind(homeworkId, studentId, String(body.note || 'Completed'), new Date().toISOString())
     .run();
   return c.json({ ok: true });
 });
@@ -628,7 +664,7 @@ app.get('/api/parent/home', async (c) => {
   const notices =
     batchIds.length > 0
       ? (await db.prepare(`SELECT n.*, b.name as batch_name FROM notices n LEFT JOIN batches b ON b.id = n.batch_id WHERE n.batch_id IS NULL OR n.batch_id IN (${placeholders}) ORDER BY n.created_at DESC`).bind(...batchIds).all()).results
-      : [];
+      : (await db.prepare(`SELECT n.*, NULL as batch_name FROM notices n WHERE n.batch_id IS NULL ORDER BY n.created_at DESC`).all()).results;
   const homework =
     batchIds.length > 0
       ? (await db.prepare(`SELECT h.*, b.name as batch_name, COALESCE(hs.status, 'pending') as my_status FROM homework h JOIN batches b ON b.id = h.batch_id LEFT JOIN homework_submissions hs ON hs.homework_id = h.id AND hs.student_id = ? WHERE h.batch_id IN (${placeholders}) ORDER BY h.due_date ASC`).bind(child.id, ...batchIds).all()).results
@@ -669,6 +705,9 @@ app.post('/api/parent/fees/:invoiceId/pay-upi', async (c) => {
   if (!inv) return c.json({ error: 'Invoice not found' }, 404);
   const linked = await db.prepare(`SELECT 1 FROM parent_children WHERE parent_user_id = ? AND student_id = ?`).bind(user.id, inv.student_id).first();
   if (!linked) return c.json({ error: 'Access denied: invoice does not belong to your child.' }, 403);
+  if (inv.status === 'paid') {
+    return c.json({ error: 'This invoice is already paid and verified.' }, 409);
+  }
 
   const body = (await c.req.json().catch(() => ({}))) as { utr?: string };
   const utr = String(body.utr || '').trim() || `UTR${Date.now().toString().slice(-9)}${Math.floor(100 + Math.random() * 899)}`;

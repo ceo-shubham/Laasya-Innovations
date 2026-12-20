@@ -22,3 +22,22 @@ database_id = "35b34b72-531f-4637-b3b4-39a4913864e4"
 [vars]
 B2_BUCKET_NAME = "laasya-innovations-storage"
 B2_BUCKET_ID = "5fbddd5eb8d88b83a32e0c17"
+
+[observability]
+enabled = false
+head_sampling_rate = 1
+redact_query_string = false
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issues]
+enabled = true

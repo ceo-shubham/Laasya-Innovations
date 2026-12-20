@@ -70,6 +70,7 @@ export function OwnerFees({
   const [title, setTitle] = useState('Monthly Tuition Fee');
   const [amount, setAmount] = useState('3500');
   const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => {
     if (location.pathname.endsWith('/review')) {
@@ -100,22 +101,32 @@ export function OwnerFees({
   }, []);
 
   async function handleVerify(inv: FeeInvoice) {
-    const res = await apiFetch<{ receiptNo: string }>(`/api/manage/fees/${inv.id}/verify`, {
-      method: 'POST',
-    });
-    setFeedback(`Verified payment for ${inv.student_name}. PDF receipt ${res.receiptNo} sent to parent portal.`);
-    await load();
-    onRefreshCounts();
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{ receiptNo: string }>(`/api/manage/fees/${inv.id}/verify`, {
+        method: 'POST',
+      });
+      setFeedback(`Verified payment for ${inv.student_name}. PDF receipt ${res.receiptNo} sent to parent portal.`);
+      await load();
+      onRefreshCounts();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to verify payment.');
+    }
   }
 
   async function handleReject(inv: FeeInvoice) {
-    await apiFetch(`/api/manage/fees/${inv.id}/reject`, {
-      method: 'POST',
-      body: JSON.stringify({ reason: 'UTR reference not matched in statement' }),
-    });
-    setFeedback(`Marked ${inv.student_name}'s payment as rejected and logged action.`);
-    await load();
-    onRefreshCounts();
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/manage/fees/${inv.id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'UTR reference not matched in statement' }),
+      });
+      setFeedback(`Marked ${inv.student_name}'s payment as rejected and logged action.`);
+      await load();
+      onRefreshCounts();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to reject payment.');
+    }
   }
 
   async function handleChangeStatus(e: React.FormEvent) {
@@ -181,6 +192,11 @@ export function OwnerFees({
       {feedback && (
         <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
           {feedback}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-md border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+          {errorMsg}
         </div>
       )}
 

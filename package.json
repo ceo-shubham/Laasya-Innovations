@@ -14,7 +14,7 @@
     "cookie-parser": "^1.4.7",
     "express": "^5.1.0",
     "hono": "^5.0.3",
-    "jspdf": "^3.0.1",
+    "jspdf": "^4.2.1",
     "lucide-react": "^0.511.0",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",

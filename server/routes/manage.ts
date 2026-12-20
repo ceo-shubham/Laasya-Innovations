@@ -6,6 +6,9 @@ import {
   buildStudentProgressReport,
   computeGrade,
   createAlert,
+  escapeHtml,
+  generateReceiptNo,
+  generateSessionCode,
   recordWhatsApp,
   requireRole,
   sendResendEmail,
@@ -13,6 +16,21 @@ import {
   type AuthedRequest,
 } from '../helpers.js';
 import { authorizeB2, uploadToB2 } from '../../shared/b2.js';
+
+const ENQUIRY_STATUSES = ['New', 'Demo Booked', 'Contacted', 'Enrolled', 'Closed'] as const;
+
+function nextRollNo(db: DatabaseSync): string {
+  const year = new Date().getFullYear();
+  const prefix = `LI-${year}-`;
+  const rows = db.prepare(`SELECT roll_no FROM students WHERE roll_no LIKE ?`).all(`${prefix}%`) as Array<{ roll_no: string }>;
+  let maxSeq = 0;
+  for (const r of rows) {
+    const tail = r.roll_no.slice(prefix.length);
+    const n = Number.parseInt(tail, 10);
+    if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+  }
+  return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+}
 
 export function createManageRouter(db: DatabaseSync): Router {
   const router = Router();
@@ -254,7 +272,7 @@ export function createManageRouter(db: DatabaseSync): Router {
       .get() as { campus_lat: number; campus_lng: number; geofence_radius_m: number };
 
     const id = uid('qr');
-    const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+    const code = generateSessionCode();
     db.prepare(
       `INSERT INTO qr_sessions (id, batch_id, session_code, date, status, campus_lat, campus_lng, radius_m, started_at)
        VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)`
@@ -578,8 +596,7 @@ export function createManageRouter(db: DatabaseSync): Router {
       return;
     }
 
-    const count = (db.prepare(`SELECT COUNT(*) as cnt FROM students`).get() as { cnt: number }).cnt;
-    const rollNo = `LI-2026-${String(count + 1).padStart(3, '0')}`;
+    const rollNo = nextRollNo(db);
     const id = uid('stu');
     const studentEmail = String(email || '').trim().toLowerCase();
     const pEmail = String(parentEmail || '').trim().toLowerCase();
@@ -621,15 +638,37 @@ export function createManageRouter(db: DatabaseSync): Router {
   router.put('/students/:id', (req, res) => {
     const { name, phone, email, parentName, parentPhone, parentEmail, status, batchIds } = req.body ?? {};
     const stuId = String(req.params.id);
+    const existingStudent = db.prepare(`SELECT id FROM students WHERE id = ?`).get(stuId);
+    if (!existingStudent) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+    const cleanName = String(name || '').trim();
     const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanPhone = String(phone || '').trim();
+    if (!cleanName || !cleanPhone) {
+      res.status(400).json({ error: 'Student name and mobile number are required.' });
+      return;
+    }
     const loginId = normalizeLoginId(cleanPhone);
+    if (loginId) {
+      const stuUser = db
+        .prepare(`SELECT id FROM users WHERE linked_student_id = ? AND role = 'student'`)
+        .get(stuId) as { id: string } | undefined;
+      const conflict = db
+        .prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`)
+        .get(loginId) as { id: string } | undefined;
+      if (conflict && conflict.id !== stuUser?.id) {
+        res.status(409).json({ error: `Another account already uses mobile Login ID "${loginId}".` });
+        return;
+      }
+    }
 
     db.prepare(
       `UPDATE students SET name = ?, phone = ?, email = ?, parent_name = ?, parent_phone = ?, parent_email = ?, status = ?
        WHERE id = ?`
     ).run(
-      String(name || '').trim(),
+      cleanName,
       cleanPhone,
       cleanEmail,
       String(parentName || '').trim(),
@@ -642,7 +681,7 @@ export function createManageRouter(db: DatabaseSync): Router {
     if (loginId) {
       db.prepare(
         `UPDATE users SET login_id = ?, email = ?, name = ?, phone = ? WHERE linked_student_id = ? AND role = 'student'`
-      ).run(loginId, cleanEmail, String(name || '').trim(), cleanPhone, stuId);
+      ).run(loginId, cleanEmail, cleanName, cleanPhone, stuId);
     }
 
     if (Array.isArray(batchIds)) {
@@ -716,8 +755,17 @@ export function createManageRouter(db: DatabaseSync): Router {
 
   router.post('/fees', (req: AuthedRequest, res) => {
     const { studentId, batchId, title, amount, dueDate, month } = req.body ?? {};
-    if (!studentId || !batchId || !amount) {
-      res.status(400).json({ error: 'studentId, batchId, and amount are required' });
+    const parsedAmount = Number(amount);
+    if (!studentId || !batchId || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      res.status(400).json({ error: 'studentId, batchId, and a positive amount are required' });
+      return;
+    }
+    if (!db.prepare(`SELECT id FROM students WHERE id = ?`).get(String(studentId))) {
+      res.status(404).json({ error: 'Student not found' });
+      return;
+    }
+    if (!db.prepare(`SELECT id FROM batches WHERE id = ?`).get(String(batchId))) {
+      res.status(404).json({ error: 'Batch not found' });
       return;
     }
     const id = uid('inv');
@@ -726,12 +774,12 @@ export function createManageRouter(db: DatabaseSync): Router {
     db.prepare(
       `INSERT INTO fee_invoices (id, student_id, batch_id, title, month, amount, due_date, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'due')`
-    ).run(id, studentId, batchId, title || 'Monthly Tuition Fee', m, Number(amount), dDate);
+    ).run(id, String(studentId), String(batchId), String(title || 'Monthly Tuition Fee'), String(m), Math.round(parsedAmount), String(dDate));
 
     db.prepare(
       `INSERT INTO fee_audit_logs (id, invoice_id, action, previous_status, new_status, actor_name, actor_role, utr, note, created_at)
        VALUES (?, ?, 'created_invoice', NULL, 'due', ?, 'owner', NULL, ?, ?)`
-    ).run(uid('aud'), id, req.user?.name || 'Owner', `Created invoice Rs. ${amount}`, new Date().toISOString());
+    ).run(uid('aud'), id, req.user?.name || 'Owner', `Created invoice Rs. ${Math.round(parsedAmount)}`, new Date().toISOString());
 
     res.status(201).json({ id });
   });
@@ -760,8 +808,12 @@ export function createManageRouter(db: DatabaseSync): Router {
       res.status(404).json({ error: 'Invoice not found' });
       return;
     }
+    if (inv.status === 'paid') {
+      res.status(409).json({ error: 'Invoice is already verified and marked paid.' });
+      return;
+    }
     const now = new Date().toISOString();
-    const receiptNo = inv.receipt_no || `RCPT-2026-${Math.floor(1100 + Math.random() * 8800)}`;
+    const receiptNo = inv.receipt_no || generateReceiptNo();
     const actorName = req.user?.name || 'Owner';
 
     db.prepare(
@@ -808,6 +860,10 @@ export function createManageRouter(db: DatabaseSync): Router {
       res.status(404).json({ error: 'Invoice not found' });
       return;
     }
+    if (inv.status === 'paid') {
+      res.status(409).json({ error: 'Cannot reject an invoice that is already paid.' });
+      return;
+    }
     const now = new Date().toISOString();
     const actorName = req.user?.name || 'Owner';
     const rejectionReason = String(reason || 'UTR could not be matched in bank statement');
@@ -849,7 +905,7 @@ export function createManageRouter(db: DatabaseSync): Router {
     const now = new Date().toISOString();
     const actorName = req.user?.name || 'Owner';
     const receiptNo =
-      status === 'paid' ? inv.receipt_no || `RCPT-2026-${Math.floor(1100 + Math.random() * 8800)}` : inv.receipt_no;
+      status === 'paid' ? inv.receipt_no || generateReceiptNo() : inv.receipt_no;
 
     db.prepare(
       `UPDATE fee_invoices SET status = ?, receipt_no = ?, verified_at = ?, verified_by = ? WHERE id = ?`
@@ -928,26 +984,46 @@ export function createManageRouter(db: DatabaseSync): Router {
       res.status(400).json({ error: 'title, batchId, and subject are required' });
       return;
     }
+    if (!db.prepare(`SELECT id FROM batches WHERE id = ?`).get(String(batchId))) {
+      res.status(404).json({ error: 'Batch not found' });
+      return;
+    }
+    const parsedMax = maxMarks === undefined || maxMarks === '' ? 50 : Number(maxMarks);
+    if (!Number.isFinite(parsedMax) || parsedMax <= 0) {
+      res.status(400).json({ error: 'maxMarks must be a positive number' });
+      return;
+    }
     const id = uid('tst');
     db.prepare(
       `INSERT INTO tests (id, title, batch_id, subject, test_date, max_marks, status, published_at)
        VALUES (?, ?, ?, ?, ?, ?, 'draft', NULL)`
-    ).run(id, title.trim(), batchId, subject.trim(), testDate || todayISO(), Number(maxMarks) || 50);
+    ).run(id, String(title).trim(), String(batchId), String(subject).trim(), testDate || todayISO(), parsedMax);
 
     res.status(201).json({ id });
   });
 
   router.put('/tests/:id/marks', (req, res) => {
+    const test = db
+      .prepare(`SELECT id, max_marks FROM tests WHERE id = ?`)
+      .get(String(req.params.id)) as { id: string; max_marks: number } | undefined;
+    if (!test) {
+      res.status(404).json({ error: 'Test not found' });
+      return;
+    }
     const { entries } = req.body ?? {};
     if (!Array.isArray(entries)) {
       res.status(400).json({ error: 'entries array required' });
       return;
     }
     for (const entry of entries) {
+      const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null || entry.marks === undefined ? null : Number(entry.marks);
+      if (marksVal !== null && (!Number.isFinite(marksVal) || marksVal < 0 || marksVal > test.max_marks)) {
+        res.status(400).json({ error: `Marks must be between 0 and ${test.max_marks}.` });
+        return;
+      }
       const existing = db
         .prepare(`SELECT id FROM test_marks WHERE test_id = ? AND student_id = ?`)
-        .get(req.params.id, entry.studentId) as { id: string } | undefined;
-      const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null ? null : Number(entry.marks);
+        .get(test.id, entry.studentId) as { id: string } | undefined;
       if (existing) {
         db.prepare(`UPDATE test_marks SET marks = ?, absent = ?, remarks = ? WHERE id = ?`).run(
           marksVal,
@@ -958,7 +1034,7 @@ export function createManageRouter(db: DatabaseSync): Router {
       } else {
         db.prepare(
           `INSERT INTO test_marks (id, test_id, student_id, marks, absent, remarks) VALUES (?, ?, ?, ?, ?, ?)`
-        ).run(uid('tm'), req.params.id, entry.studentId, marksVal, entry.absent ? 1 : 0, String(entry.remarks || ''));
+        ).run(uid('tm'), test.id, entry.studentId, marksVal, entry.absent ? 1 : 0, String(entry.remarks || ''));
       }
     }
     res.json({ ok: true });
@@ -974,14 +1050,26 @@ export function createManageRouter(db: DatabaseSync): Router {
       res.status(404).json({ error: 'Test not found' });
       return;
     }
+    if (test.status === 'published') {
+      res.status(409).json({ error: 'Test is already published.' });
+      return;
+    }
+    if (!Number.isFinite(test.max_marks) || test.max_marks <= 0) {
+      res.status(400).json({ error: 'Cannot publish test with invalid max marks.' });
+      return;
+    }
 
     // Save marks if sent alongside publish
     if (Array.isArray(req.body?.entries)) {
       for (const entry of req.body.entries) {
+        const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null || entry.marks === undefined ? null : Number(entry.marks);
+        if (marksVal !== null && (!Number.isFinite(marksVal) || marksVal < 0 || marksVal > test.max_marks)) {
+          res.status(400).json({ error: `Marks must be between 0 and ${test.max_marks}.` });
+          return;
+        }
         const existing = db
           .prepare(`SELECT id FROM test_marks WHERE test_id = ? AND student_id = ?`)
           .get(test.id, entry.studentId) as { id: string } | undefined;
-        const marksVal = entry.absent ? null : entry.marks === '' || entry.marks === null ? null : Number(entry.marks);
         if (existing) {
           db.prepare(`UPDATE test_marks SET marks = ?, absent = ?, remarks = ? WHERE id = ?`).run(
             marksVal,
@@ -1244,8 +1332,17 @@ export function createManageRouter(db: DatabaseSync): Router {
 
   router.put('/enquiries/:id', (req, res) => {
     const { status, demoDate, notes } = req.body ?? {};
+    if (!status || !(ENQUIRY_STATUSES as readonly string[]).includes(String(status))) {
+      res.status(400).json({ error: 'Invalid enquiry status' });
+      return;
+    }
+    const existing = db.prepare(`SELECT id FROM enquiries WHERE id = ?`).get(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Enquiry not found' });
+      return;
+    }
     db.prepare(`UPDATE enquiries SET status = ?, demo_date = ?, notes = ? WHERE id = ?`).run(
-      status,
+      String(status),
       demoDate || null,
       notes || '',
       req.params.id
@@ -1287,11 +1384,25 @@ export function createManageRouter(db: DatabaseSync): Router {
       res.status(404).json({ error: 'Enquiry not found' });
       return;
     }
-    const batchId = req.body?.batchId || 'b1';
-    const count = (db.prepare(`SELECT COUNT(*) as cnt FROM students`).get() as { cnt: number }).cnt;
-    const rollNo = `LI-2026-${String(count + 1).padStart(3, '0')}`;
+    const batchId = String(req.body?.batchId || '');
+    const batch = batchId
+      ? (db.prepare(`SELECT id FROM batches WHERE id = ?`).get(batchId) as { id: string } | undefined)
+      : (db.prepare(`SELECT id FROM batches WHERE status = 'Active' ORDER BY start_time ASC LIMIT 1`).get() as { id: string } | undefined);
+    if (!batch) {
+      res.status(400).json({ error: 'Valid batchId is required to enroll this enquiry.' });
+      return;
+    }
+    const loginId = normalizeLoginId(enq.phone);
+    if (loginId) {
+      const existingUser = db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).get(loginId);
+      if (existingUser) {
+        res.status(409).json({ error: `A student/user with mobile Login ID "${loginId}" already exists.` });
+        return;
+      }
+    }
+    const rollNo = nextRollNo(db);
     const stuId = uid('stu');
-    const sEmail = (enq.email || `${rollNo.toLowerCase()}@laasyainnovations.in`).toLowerCase();
+    const sEmail = (enq.email || '').trim().toLowerCase();
     const today = todayISO();
 
     db.prepare(
@@ -1299,10 +1410,16 @@ export function createManageRouter(db: DatabaseSync): Router {
        VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)`
     ).run(stuId, rollNo, enq.name, enq.phone, sEmail, today, `${enq.name} (Guardian)`, enq.phone, '');
 
-    db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).run(stuId, batchId);
+    db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).run(stuId, batch.id);
+    if (loginId) {
+      db.prepare(
+        `INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
+         VALUES (?, ?, ?, ?, 1, 'student', ?, ?, ?)`
+      ).run(uid('u'), loginId, sEmail, hashPassword('laasya123'), enq.name.trim(), enq.phone.trim(), stuId);
+    }
     db.prepare(`UPDATE enquiries SET status = 'Enrolled' WHERE id = ?`).run(enq.id);
 
-    res.json({ ok: true, studentId: stuId, rollNo });
+    res.json({ ok: true, studentId: stuId, rollNo, loginId: loginId || undefined });
   });
 
   // 12. Progress Reports
@@ -1319,6 +1436,10 @@ export function createManageRouter(db: DatabaseSync): Router {
   });
 
   router.post('/reports/:studentId/remark', (req, res) => {
+    if (!db.prepare(`SELECT id FROM students WHERE id = ?`).get(req.params.studentId)) {
+      res.status(404).json({ error: 'Student not found' });
+      return;
+    }
     const { month, teacherRemark } = req.body ?? {};
     const m = month || currentMonthISO();
     db.prepare(
@@ -1371,7 +1492,18 @@ export function createManageRouter(db: DatabaseSync): Router {
   });
 
   router.delete('/teachers/:id', (req, res) => {
-    db.prepare(`DELETE FROM teachers WHERE id = ?`).run(req.params.id);
+    const teacher = db.prepare(`SELECT id, phone, email FROM teachers WHERE id = ?`).get(req.params.id) as
+      | { id: string; phone: string; email: string }
+      | undefined;
+    if (!teacher) {
+      res.status(404).json({ error: 'Teacher not found' });
+      return;
+    }
+    db.prepare(`DELETE FROM teachers WHERE id = ?`).run(teacher.id);
+    const loginId = normalizeLoginId(teacher.phone || teacher.email || teacher.id);
+    if (loginId) {
+      db.prepare(`DELETE FROM users WHERE role = 'teacher' AND LOWER(login_id) = LOWER(?)`).run(loginId);
+    }
     res.json({ ok: true });
   });
 
@@ -1430,6 +1562,22 @@ export function createManageRouter(db: DatabaseSync): Router {
         ? body.resend_api_key.trim()
         : String(current.resend_api_key || '');
 
+    const campusLat = body.campus_lat !== undefined && body.campus_lat !== '' ? Number(body.campus_lat) : Number(current.campus_lat ?? 14.7245);
+    const campusLng = body.campus_lng !== undefined && body.campus_lng !== '' ? Number(body.campus_lng) : Number(current.campus_lng ?? 78.7322);
+    const geofenceRadiusM = body.geofence_radius_m !== undefined && body.geofence_radius_m !== '' ? Number(body.geofence_radius_m) : Number(current.geofence_radius_m ?? 150);
+    if (!Number.isFinite(campusLat) || campusLat < -90 || campusLat > 90) {
+      res.status(400).json({ error: 'campus_lat must be a number between -90 and 90.' });
+      return;
+    }
+    if (!Number.isFinite(campusLng) || campusLng < -180 || campusLng > 180) {
+      res.status(400).json({ error: 'campus_lng must be a number between -180 and 180.' });
+      return;
+    }
+    if (!Number.isFinite(geofenceRadiusM) || geofenceRadiusM <= 0) {
+      res.status(400).json({ error: 'geofence_radius_m must be a positive number.' });
+      return;
+    }
+
     db.prepare(
       `UPDATE institute_settings
        SET name = ?, tagline = ?, address = ?, phone = ?, website = ?, hours = ?, upi_id = ?,
@@ -1448,9 +1596,9 @@ export function createManageRouter(db: DatabaseSync): Router {
       body.logo_data_url !== undefined
         ? (body.logo_data_url ? String(body.logo_data_url) : null)
         : (current.logo_data_url ? String(current.logo_data_url) : null),
-      Number(body.campus_lat ?? current.campus_lat ?? 14.7245),
-      Number(body.campus_lng ?? current.campus_lng ?? 78.7322),
-      Number(body.geofence_radius_m ?? current.geofence_radius_m ?? 150),
+      campusLat,
+      campusLng,
+      Math.round(geofenceRadiusM),
       body.whatsapp_connected !== undefined ? (body.whatsapp_connected ? 1 : 0) : Number(current.whatsapp_connected ?? 0),
       String(body.whatsapp_number ?? current.whatsapp_number ?? ''),
       String(body.admin_email ?? current.admin_email ?? 'official@zenstro.in').trim(),
@@ -1459,7 +1607,7 @@ export function createManageRouter(db: DatabaseSync): Router {
     );
 
     const updated = db.prepare(`SELECT * FROM institute_settings WHERE id = 1`).get() as Record<string, unknown>;
-    const apiKey = String(updated.resend_api_key || '');
+    const apiKey = String(updated.resend_api_key || '') || process.env.RESEND_API_KEY || '';
     res.json({
       settings: {
         ...updated,
@@ -1479,7 +1627,7 @@ export function createManageRouter(db: DatabaseSync): Router {
       to: settings.admin_email,
       subject: `${settings.name} - Test Email Verification`,
       text: `${settings.name}\n${settings.address}\nPhone: ${settings.phone}\n\nYour Resend email configuration is working.`,
-      html: `<p><strong>${settings.name}</strong><br/>${settings.address}<br/>Phone: ${settings.phone}</p><p>Your Resend email configuration is working.</p>`,
+      html: `<p><strong>${escapeHtml(settings.name)}</strong><br/>${escapeHtml(settings.address)}<br/>Phone: ${escapeHtml(settings.phone)}</p><p>Your Resend email configuration is working.</p>`,
       purpose: 'test_email',
     });
     res.json(result);
@@ -1519,11 +1667,15 @@ export function createManageRouter(db: DatabaseSync): Router {
     };
     const bytes = new TextEncoder().encode(JSON.stringify(snapshot, null, 2));
     const fileName = `backups/snapshot_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
-    const uploaded = await uploadToB2(
-      { keyId, applicationKey, bucketName, bucketId: process.env.B2_BUCKET_ID },
-      { fileName, contentType: 'application/json', bytes }
-    );
-    res.json({ ok: true, ...uploaded });
+    try {
+      const uploaded = await uploadToB2(
+        { keyId, applicationKey, bucketName, bucketId: process.env.B2_BUCKET_ID },
+        { fileName, contentType: 'application/json', bytes }
+      );
+      res.json({ ok: true, ...uploaded });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'B2 backup error' });
+    }
   });
 
   router.get('/whatsapp', (_req, res) => {
@@ -1554,8 +1706,14 @@ export function createManageRouter(db: DatabaseSync): Router {
 
   router.post('/billing/checkout', (req, res) => {
     const { planName, billingCycle, amount, paymentMethod } = req.body ?? {};
-    if (!planName || !amount) {
-      res.status(400).json({ error: 'planName and amount are required' });
+    const parsedAmount = Number(amount);
+    const cycle = billingCycle || 'monthly';
+    if (!planName || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      res.status(400).json({ error: 'planName and a positive amount are required' });
+      return;
+    }
+    if (cycle !== 'monthly' && cycle !== 'annual') {
+      res.status(400).json({ error: 'billingCycle must be monthly or annual' });
       return;
     }
     const txRef = `PAY-LAASYA-${Date.now().toString().slice(-6)}`;
@@ -1563,11 +1721,11 @@ export function createManageRouter(db: DatabaseSync): Router {
     db.prepare(
       `INSERT INTO billing_invoices (id, plan_name, billing_cycle, amount, payment_method, transaction_ref, status, created_at)
        VALUES (?, ?, ?, ?, ?, ?, 'Paid', ?)`
-    ).run(id, planName, billingCycle || 'monthly', Number(amount), paymentMethod || 'UPI', txRef, new Date().toISOString());
+    ).run(id, String(planName), cycle, Math.round(parsedAmount), String(paymentMethod || 'UPI'), txRef, new Date().toISOString());
 
     db.prepare(`UPDATE institute_settings SET active_plan = ?, billing_cycle = ? WHERE id = 1`).run(
-      planName,
-      billingCycle || 'monthly'
+      String(planName),
+      cycle
     );
     res.status(201).json({ id, transactionRef: txRef, activePlan: planName });
   });

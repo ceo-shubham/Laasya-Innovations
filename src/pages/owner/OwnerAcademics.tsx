@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
-import { apiFetch, COURSES_LIST, formatDate, formatDateTime } from '../../lib/api';
+import { apiFetch, COURSES_LIST, formatDate, formatDateTime, localTodayISO } from '../../lib/api';
 import { Button, Card, Modal, PageHeader, StatusBadge } from '../../components/UI';
 
 // 1. Homework
@@ -12,7 +12,7 @@ export function OwnerHomework() {
   const [subject, setSubject] = useState<string>(COURSES_LIST[2]);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [dueDate, setDueDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [dueDate, setDueDate] = useState(() => localTodayISO());
 
   async function load() {
     const res = await apiFetch<{

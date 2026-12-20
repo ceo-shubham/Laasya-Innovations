@@ -27,15 +27,35 @@ export function createApp(db: DatabaseSync) {
       return;
     }
     const rawKey = req.params.key;
-    const fileKey = Array.isArray(rawKey) ? rawKey.join('/') : String(rawKey || '');
-    const upstream = await downloadFromB2({ keyId, applicationKey, bucketName }, fileKey);
-    if (!upstream.ok) {
-      res.status(upstream.status).json({ error: 'File not found in storage' });
+    const fileKey = (Array.isArray(rawKey) ? rawKey.join('/') : String(rawKey || '')).replace(/\\/g, '/');
+    if (!fileKey || fileKey.startsWith('/') || fileKey.split('/').some((seg) => seg === '..' || seg === '.')) {
+      res.status(400).json({ error: 'Invalid file key' });
       return;
     }
-    res.setHeader('Content-Type', upstream.headers.get('Content-Type') || 'application/octet-stream');
-    const buf = Buffer.from(await upstream.arrayBuffer());
-    res.send(buf);
+    const role = (req as { user?: { role?: string } }).user?.role;
+    if (fileKey.startsWith('backups/') && role !== 'owner') {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+    if (!fileKey.startsWith('materials/') && role !== 'owner' && role !== 'teacher') {
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+    try {
+      const upstream = await downloadFromB2({ keyId, applicationKey, bucketName }, fileKey);
+      if (!upstream.ok) {
+        const status = upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502;
+        res.status(status).json({ error: 'File not found in storage' });
+        return;
+      }
+      res.setHeader('Content-Type', upstream.headers.get('Content-Type') || 'application/octet-stream');
+      const baseName = (fileKey.split('/').pop() || 'attachment').replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.setHeader('Content-Disposition', `inline; filename="${baseName}"`);
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.send(buf);
+    } catch {
+      res.status(502).json({ error: 'Storage download failed' });
+    }
   });
 
   app.get('/favicon.ico', (_req, res) => {

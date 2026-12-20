@@ -160,20 +160,25 @@ export function OwnerStudents() {
   async function handleResetPassword(e: React.FormEvent) {
     e.preventDefault();
     if (!resetTarget) return;
-    const res = await apiFetch<{ loginId: string; tempPassword: string }>(
-      `/api/manage/students/${resetTarget.id}/reset-password`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ tempPassword, requireChange }),
-      }
-    );
-    setFeedback(
-      `Password reset for ${resetTarget.name} (ID: ${res.loginId}). Temporary password: ${res.tempPassword}. ${
-        requireChange ? 'Student can set a new password on next login.' : ''
-      }`
-    );
-    setResetTarget(null);
-    await load();
+    setFormError('');
+    try {
+      const res = await apiFetch<{ loginId: string; tempPassword: string }>(
+        `/api/manage/students/${resetTarget.id}/reset-password`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ tempPassword, requireChange }),
+        }
+      );
+      setFeedback(
+        `Password reset for ${resetTarget.name} (ID: ${res.loginId}). Temporary password: ${res.tempPassword}. ${
+          requireChange ? 'Student can set a new password on next login.' : ''
+        }`
+      );
+      setResetTarget(null);
+      await load();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to reset password');
+    }
   }
 
   return (
@@ -478,6 +483,11 @@ export function OwnerStudents() {
               temporary password.
             </span>
           </label>
+          {formError && (
+            <p className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {formError}
+            </p>
+          )}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" onClick={() => setResetTarget(null)}>
               Cancel

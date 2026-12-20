@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { FileDown, Save } from 'lucide-react';
-import { apiFetch } from '../../lib/api';
+import { apiFetch, localTodayISO } from '../../lib/api';
 import { downloadProgressReportPdf, type ProgressReportPdfInput } from '../../lib/pdf';
 import { Button, Card, PageHeader, ScoreTrendChart, StatCard, StatusBadge } from '../../components/UI';
 
@@ -27,7 +27,7 @@ interface ReportPayload extends ProgressReportPdfInput {
 export function OwnerReports() {
   const [students, setStudents] = useState<Array<{ id: string; roll_no: string; name: string }>>([]);
   const [selectedId, setSelectedId] = useState('');
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => localTodayISO().slice(0, 7));
   const [report, setReport] = useState<ReportPayload | null>(null);
   const [remark, setRemark] = useState('');
   const [savedMsg, setSavedMsg] = useState('');

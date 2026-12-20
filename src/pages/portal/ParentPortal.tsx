@@ -117,6 +117,7 @@ export function ParentPortal({ selectedChildId }: { selectedChildId: string }) {
   const [generatedUtr, setGeneratedUtr] = useState('');
   const [paying, setPaying] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
   async function load() {
     try {
@@ -149,6 +150,7 @@ export function ParentPortal({ selectedChildId }: { selectedChildId: string }) {
   async function handleSubmitUtr() {
     if (!upiModal) return;
     setPaying(true);
+    setErrorMsg('');
     try {
       const res = await apiFetch<{ utr: string }>(`/api/parent/fees/${upiModal.id}/pay-upi`, {
         method: 'POST',
@@ -157,6 +159,9 @@ export function ParentPortal({ selectedChildId }: { selectedChildId: string }) {
       setFeedback(`UPI payment submitted (${res.utr}). Awaiting Owner verification for PDF receipt.`);
       setUpiModal(null);
       await load();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to submit UPI payment.');
+      setUpiModal(null);
     } finally {
       setPaying(false);
     }
@@ -181,6 +186,11 @@ export function ParentPortal({ selectedChildId }: { selectedChildId: string }) {
         {feedback && (
           <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
             {feedback}
+          </div>
+        )}
+        {errorMsg && (
+          <div className="rounded-md border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+            {errorMsg}
           </div>
         )}
 

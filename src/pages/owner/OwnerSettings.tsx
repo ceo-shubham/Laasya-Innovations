@@ -26,6 +26,7 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
   const [emailLogs, setEmailLogs] = useState<EmailLog[]>([]);
   const [resendKeyInput, setResendKeyInput] = useState('');
   const [savedMsg, setSavedMsg] = useState('');
+  const [saveError, setSaveError] = useState('');
   const [testEmailMsg, setTestEmailMsg] = useState('');
   const [b2Msg, setB2Msg] = useState('');
 
@@ -42,32 +43,42 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     if (!settings) return;
-    await apiFetch('/api/manage/settings', {
-      method: 'PUT',
-      body: JSON.stringify({
-        ...settings,
-        resend_api_key: resendKeyInput.trim(),
-      }),
-    });
-    setResendKeyInput('');
-    applyBrandTheme(settings.brand_color);
-    await onBrandingUpdated();
-    await load();
-    setSavedMsg('Institute settings and email configuration updated.');
+    setSavedMsg('');
+    setSaveError('');
+    try {
+      await apiFetch('/api/manage/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...settings,
+          resend_api_key: resendKeyInput.trim(),
+        }),
+      });
+      setResendKeyInput('');
+      applyBrandTheme(settings.brand_color);
+      await onBrandingUpdated();
+      await load();
+      setSavedMsg('Institute settings and email configuration updated.');
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save settings.');
+    }
   }
 
   async function handleTestEmail() {
     setTestEmailMsg('');
-    const res = await apiFetch<{ sent: boolean; status: string; error?: string }>(
-      '/api/manage/settings/test-email',
-      { method: 'POST' }
-    );
-    setTestEmailMsg(
-      res.sent
-        ? `Test email sent to ${settings?.admin_email}.`
-        : `Email not delivered: ${res.error || res.status}`
-    );
-    await load();
+    try {
+      const res = await apiFetch<{ sent: boolean; status: string; error?: string }>(
+        '/api/manage/settings/test-email',
+        { method: 'POST' }
+      );
+      setTestEmailMsg(
+        res.sent
+          ? `Test email sent to ${settings?.admin_email}.`
+          : `Email not delivered: ${res.error || res.status}`
+      );
+      await load();
+    } catch (err) {
+      setTestEmailMsg(err instanceof Error ? err.message : 'Failed to send test email.');
+    }
   }
 
   async function handleTestB2() {
@@ -122,6 +133,11 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
       {savedMsg && (
         <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
           {savedMsg}
+        </div>
+      )}
+      {saveError && (
+        <div className="rounded-md border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+          {saveError}
         </div>
       )}
 
@@ -212,7 +228,10 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
                 type="number"
                 step="0.0001"
                 value={settings.campus_lat ?? 14.7245}
-                onChange={(e) => setSettings({ ...settings, campus_lat: Number(e.target.value) })}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSettings({ ...settings, campus_lat: v === '' ? undefined : Number(v) });
+                }}
                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 font-mono text-sm"
               />
             </div>
@@ -222,7 +241,10 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
                 type="number"
                 step="0.0001"
                 value={settings.campus_lng ?? 78.7322}
-                onChange={(e) => setSettings({ ...settings, campus_lng: Number(e.target.value) })}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSettings({ ...settings, campus_lng: v === '' ? undefined : Number(v) });
+                }}
                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 font-mono text-sm"
               />
             </div>
@@ -230,8 +252,12 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
               <label className="block text-xs font-medium text-gray-700">Radius (meters)</label>
               <input
                 type="number"
+                min={1}
                 value={settings.geofence_radius_m ?? 150}
-                onChange={(e) => setSettings({ ...settings, geofence_radius_m: Number(e.target.value) })}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setSettings({ ...settings, geofence_radius_m: v === '' ? undefined : Number(v) });
+                }}
                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 font-mono text-sm"
               />
             </div>

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Send, Save } from 'lucide-react';
-import { apiFetch, COURSES_LIST, formatDate } from '../../lib/api';
+import { apiFetch, COURSES_LIST, formatDate, localTodayISO } from '../../lib/api';
 import { Button, Card, Modal, PageHeader, StatusBadge } from '../../components/UI';
 
 interface MarksEntry {
@@ -36,9 +36,10 @@ export function OwnerTests() {
   const [title, setTitle] = useState('');
   const [batchId, setBatchId] = useState('');
   const [subject, setSubject] = useState<string>(COURSES_LIST[2]);
-  const [testDate, setTestDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [testDate, setTestDate] = useState(() => localTodayISO());
   const [maxMarks, setMaxMarks] = useState('50');
   const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
   async function load(selectId?: string) {
     const res = await apiFetch<{
@@ -78,24 +79,34 @@ export function OwnerTests() {
 
   async function handleSaveMarks() {
     if (!selectedTest) return;
-    await apiFetch(`/api/manage/tests/${selectedTest.id}/marks`, {
-      method: 'PUT',
-      body: JSON.stringify({ entries: draftEntries }),
-    });
-    setFeedback('Marks saved to draft.');
-    await load(selectedTest.id);
+    setErrorMsg('');
+    try {
+      await apiFetch(`/api/manage/tests/${selectedTest.id}/marks`, {
+        method: 'PUT',
+        body: JSON.stringify({ entries: draftEntries }),
+      });
+      setFeedback('Marks saved to draft.');
+      await load(selectedTest.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save marks.');
+    }
   }
 
   async function handleSaveAndPublish() {
     if (!selectedTest) return;
-    const res = await apiFetch<{ rankedCount: number }>(`/api/manage/tests/${selectedTest.id}/publish`, {
-      method: 'POST',
-      body: JSON.stringify({ entries: draftEntries }),
-    });
-    setFeedback(
-      `Published "${selectedTest.title}". Ranks computed for ${res.rankedCount} students and parent alerts queued.`
-    );
-    await load(selectedTest.id);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{ rankedCount: number }>(`/api/manage/tests/${selectedTest.id}/publish`, {
+        method: 'POST',
+        body: JSON.stringify({ entries: draftEntries }),
+      });
+      setFeedback(
+        `Published "${selectedTest.title}". Ranks computed for ${res.rankedCount} students and parent alerts queued.`
+      );
+      await load(selectedTest.id);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to publish test.');
+    }
   }
 
   async function handleCreateTest(e: React.FormEvent) {
@@ -125,6 +136,11 @@ export function OwnerTests() {
       {feedback && (
         <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
           {feedback}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-md border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-900">
+          {errorMsg}
         </div>
       )}
 

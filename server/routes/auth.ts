@@ -3,7 +3,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { COURSES, hashPassword, normalizeLoginId, verifyPassword } from '../db.js';
 import {
   createSession,
+  escapeHtml,
+  generateOtpCode,
   requireAuth,
+  safeEqualString,
   sendResendEmail,
   uid,
   type AuthedRequest,
@@ -173,6 +176,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
     res.cookie('laasya_session', token, {
       httpOnly: true,
       sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production' || req.secure,
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
     res.json({
@@ -213,7 +217,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
       .prepare(`SELECT name, address, phone, hours, admin_email FROM institute_settings WHERE id = 1`)
       .get() as { name: string; address: string; phone: string; hours: string; admin_email: string };
 
-    const otpCode = String(Math.floor(100000 + Math.random() * 900000));
+    const otpCode = generateOtpCode();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
 
@@ -241,7 +245,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
           to: user.email.trim(),
           subject: `${settings.name} - Password Reset OTP`,
           text: studentEmailBody,
-          html: `<p><strong>${settings.name}</strong><br/>${settings.address}<br/>Phone: ${settings.phone}</p><p>Hello ${user.name},</p><p>Your Forgot Password OTP is: <strong>${otpCode}</strong> (valid for 15 minutes).</p>`,
+          html: `<p><strong>${escapeHtml(settings.name)}</strong><br/>${escapeHtml(settings.address)}<br/>Phone: ${escapeHtml(settings.phone)}</p><p>Hello ${escapeHtml(user.name)},</p><p>Your Forgot Password OTP is: <strong>${escapeHtml(otpCode)}</strong> (valid for 15 minutes).</p>`,
           purpose: 'student_forgot_password',
         });
 
@@ -249,7 +253,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
           to: settings.admin_email,
           subject: `${settings.name} - Student Password Reset OTP (${user.name})`,
           text: `Student ${user.name} (${user.phone}) requested a password reset OTP: ${otpCode}. Also sent to ${user.email.trim()}.`,
-          html: `<p><strong>${settings.name}</strong></p><p>Student <strong>${user.name}</strong> (Mobile: ${user.phone}) requested a password reset.</p><p>OTP: <strong>${otpCode}</strong> (also emailed to ${user.email.trim()}).</p>`,
+          html: `<p><strong>${escapeHtml(settings.name)}</strong></p><p>Student <strong>${escapeHtml(user.name)}</strong> (Mobile: ${escapeHtml(user.phone)}) requested a password reset.</p><p>OTP: <strong>${escapeHtml(otpCode)}</strong> (also emailed to ${escapeHtml(user.email.trim())}).</p>`,
           purpose: 'admin_student_otp_copy',
         });
 
@@ -278,7 +282,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
         to: settings.admin_email,
         subject: `${settings.name} - ${user.role === 'teacher' ? 'Teacher' : 'Admin'} Password Reset OTP`,
         text: adminBody,
-        html: `<p><strong>${settings.name}</strong><br/>${settings.address}<br/>Phone: ${settings.phone}<br/>${settings.hours}</p><hr/><p><strong>Role:</strong> ${user.role.toUpperCase()}<br/><strong>Account:</strong> ${user.name} (ID: ${user.login_id})</p><p><strong>Password Reset OTP:</strong> <span style="font-size:18px;letter-spacing:2px;">${otpCode}</span></p><p>Valid for 15 minutes.</p>`,
+        html: `<p><strong>${escapeHtml(settings.name)}</strong><br/>${escapeHtml(settings.address)}<br/>Phone: ${escapeHtml(settings.phone)}<br/>${escapeHtml(settings.hours)}</p><hr/><p><strong>Role:</strong> ${escapeHtml(user.role.toUpperCase())}<br/><strong>Account:</strong> ${escapeHtml(user.name)} (ID: ${escapeHtml(user.login_id)})</p><p><strong>Password Reset OTP:</strong> <span style="font-size:18px;letter-spacing:2px;">${escapeHtml(otpCode)}</span></p><p>Valid for 15 minutes.</p>`,
         purpose: `${user.role}_forgot_password`,
       });
 
@@ -336,7 +340,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
       )
       .get(user.id) as { id: string; otp_code: string; expires_at: string } | undefined;
 
-    if (!row || row.otp_code !== otp) {
+    if (!row || !safeEqualString(row.otp_code, otp)) {
       res.status(400).json({ error: 'Invalid OTP code.' });
       return;
     }
@@ -378,6 +382,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
     res.cookie('laasya_session', token, {
       httpOnly: true,
       sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production' || req.secure,
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
     res.json({
@@ -387,8 +392,12 @@ export function createAuthRouter(db: DatabaseSync): Router {
   });
 
   router.post('/auth/logout', (req, res) => {
-    const token = req.cookies?.laasya_session as string | undefined;
-    if (token) {
+    const bearer = req.headers.authorization?.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : undefined;
+    const cookieToken = req.cookies?.laasya_session as string | undefined;
+    const tokens = [bearer, cookieToken].filter((t): t is string => Boolean(t));
+    for (const token of tokens) {
       db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
     }
     res.clearCookie('laasya_session');
