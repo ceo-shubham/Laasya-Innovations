@@ -665,6 +665,34 @@ describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Regi
       .set('Authorization', `Bearer ${adminToken}`);
     expect(delFake.status).toBe(200);
 
+    // Admin edits student profile before approving (fix name, courses, and batches)
+    const editReg = await request(app)
+      .put(`/api/manage/live-registrations/${regGenuine.body.id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Kiranmai Devi K',
+        phone: '9911223344',
+        parentName: 'Ramesh Babu K',
+        parentPhone: '9911223300',
+        email: 'kiranmai@example.com',
+        qualificationOrSchool: 'B.Sc Computer Science',
+        address: 'Mydukur Main Rd',
+        notes: 'Verified office copy',
+        courses: ['Python', 'C-Language'],
+        batchIds: ['b2', 'b3'],
+      });
+    expect(editReg.status).toBe(200);
+
+    const queueAfterEdit = await request(app)
+      .get('/api/manage/live-registrations')
+      .set('Authorization', `Bearer ${adminToken}`);
+    const editedItem = queueAfterEdit.body.pending.find(
+      (r: { id: string }) => r.id === regGenuine.body.id
+    );
+    expect(editedItem.name).toBe('Kiranmai Devi K');
+    expect(editedItem.courses).toEqual(['Python', 'C-Language']);
+    expect(editedItem.batchIds).toEqual(['b2', 'b3']);
+
     const approveRes = await request(app)
       .post(`/api/manage/live-registrations/${regGenuine.body.id}/approve`)
       .set('Authorization', `Bearer ${adminToken}`)
@@ -674,6 +702,19 @@ describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Regi
     expect(approveRes.body.tempPassword).toBe('3344');
     expect(approveRes.body.parentLoginId).toBe('P9911223344');
     expect(approveRes.body.parentTempPassword).toBe('3344');
+
+    const editAfterApprove = await request(app)
+      .put(`/api/manage/live-registrations/${regGenuine.body.id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Should Fail',
+        phone: '9911223344',
+        parentName: 'Ramesh Babu K',
+        parentPhone: '9911223300',
+        courses: ['Python'],
+        batchIds: ['b3'],
+      });
+    expect(editAfterApprove.status).toBe(409);
 
     // Student logs in with mobile + last 4 digits
     const stuFirstLogin = await loginWith('9911223344', '3344');
@@ -695,7 +736,7 @@ describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Regi
       .get('/api/student/home')
       .set('Authorization', `Bearer ${stuFirstLogin.body.token}`);
     expect(allowedPortal.status).toBe(200);
-    expect(allowedPortal.body.profile.name).toBe('Kiranmai Devi');
+    expect(allowedPortal.body.profile.name).toBe('Kiranmai Devi K');
 
     // Parent logs in with P + mobile + last 4 digits -> forced password change -> sees child dashboard
     const parentFirstLogin = await loginWith('P9911223344', '3344');
@@ -717,7 +758,7 @@ describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Regi
       .get('/api/parent/home')
       .set('Authorization', `Bearer ${parentFirstLogin.body.token}`);
     expect(allowedParent.status).toBe(200);
-    expect(allowedParent.body.selectedChild.name).toBe('Kiranmai Devi');
+    expect(allowedParent.body.selectedChild.name).toBe('Kiranmai Devi K');
 
     // Admin batch & timing edits reflect immediately in /api/public/institute courses & batches
     const newBatch = await request(app)

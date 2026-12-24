@@ -1,4 +1,4 @@
-const CACHE_NAME = 'laasya-portal-v2';
+const CACHE_NAME = 'laasya-portal-v3';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

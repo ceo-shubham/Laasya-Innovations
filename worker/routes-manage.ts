@@ -290,6 +290,99 @@ export function registerManageRoutes(
     return c.json({ ok: true, liveRegistration: getLiveRegistrationState(updated) });
   });
 
+  app.put('/api/manage/live-registrations/:id', async (c) => {
+    const db = c.env.DB;
+    const regId = c.req.param('id');
+    const reg = await db.prepare(`SELECT * FROM live_registrations WHERE id = ?`).bind(regId).first<Record<string, unknown>>();
+    if (!reg) return c.json({ error: 'Live registration entry not found.' }, 404);
+    if (reg.status === 'approved') {
+      return c.json({ error: 'Approved registrations can be edited from the Students page.' }, 409);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const cleanName = String(body.name || '').trim();
+    const cleanPhone = normalizeLoginId(String(body.phone || ''));
+    const cleanParentName = String(body.parentName || '').trim();
+    const cleanParentPhone = normalizeLoginId(String(body.parentPhone || ''));
+    const cleanEmail = String(body.email || '').trim().toLowerCase();
+    const cleanQualification = String(body.qualificationOrSchool || '').trim();
+    const cleanAddress = String(body.address || '').trim();
+    const cleanNotes = String(body.notes || '').trim();
+
+    if (!cleanName) {
+      return c.json({ error: 'Student full name is required.' }, 400);
+    }
+    if (!/^\d{10}$/.test(cleanPhone)) {
+      return c.json({ error: 'Enter a valid 10-digit student mobile number.' }, 400);
+    }
+    if (!cleanParentName) {
+      return c.json({ error: 'Parent / Guardian name is required.' }, 400);
+    }
+    if (!/^\d{10}$/.test(cleanParentPhone)) {
+      return c.json({ error: 'Enter a valid 10-digit parent/guardian mobile number.' }, 400);
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return c.json({ error: 'Enter a valid email address or leave it blank.' }, 400);
+    }
+
+    const parentLoginId = `P${cleanPhone}`;
+    const dupUser = await db
+      .prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?) OR LOWER(login_id) = LOWER(?)`)
+      .bind(cleanPhone, parentLoginId)
+      .first();
+    if (dupUser) {
+      return c.json({ error: `Mobile Login ID "${cleanPhone}" or "${parentLoginId}" already exists in Students/Users.` }, 409);
+    }
+    const dupPending = await db
+      .prepare(`SELECT id FROM live_registrations WHERE id != ? AND status = 'pending' AND phone = ?`)
+      .bind(regId, cleanPhone)
+      .first();
+    if (dupPending) {
+      return c.json({ error: `Another pending live registration already uses mobile "${cleanPhone}".` }, 409);
+    }
+
+    const rawCourses = Array.isArray(body.courses) ? body.courses : [];
+    const cleanCourses = Array.from(
+      new Set(rawCourses.map((x) => String(x || '').trim()).filter(Boolean))
+    );
+
+    const rawBatchIds = Array.isArray(body.batchIds) ? body.batchIds : [];
+    const validBatchIds: string[] = [];
+    for (const bid of Array.from(new Set(rawBatchIds.map((x) => String(x || '').trim()).filter(Boolean)))) {
+      if (await db.prepare(`SELECT id FROM batches WHERE id = ?`).bind(bid).first()) {
+        validBatchIds.push(bid);
+      }
+    }
+    if (validBatchIds.length === 0 && cleanCourses.length === 0) {
+      return c.json({ error: 'Select at least one course or batch.' }, 400);
+    }
+
+    await db
+      .prepare(
+        `UPDATE live_registrations
+         SET name = ?, phone = ?, email = ?, parent_name = ?, parent_phone = ?,
+             batch_ids_json = ?, courses_json = ?, address = ?, qualification_or_school = ?, notes = ?
+         WHERE id = ?`
+      )
+      .bind(
+        cleanName,
+        cleanPhone,
+        cleanEmail,
+        cleanParentName,
+        cleanParentPhone,
+        JSON.stringify(validBatchIds),
+        JSON.stringify(cleanCourses),
+        cleanAddress,
+        cleanQualification,
+        cleanNotes,
+        regId
+      )
+      .run();
+
+    triggerB2AutoSync(db, c.env, (p) => c.executionCtx.waitUntil(p));
+    return c.json({ ok: true });
+  });
+
   app.post('/api/manage/live-registrations/:id/approve', async (c) => {
     const db = c.env.DB;
     const regId = c.req.param('id');
