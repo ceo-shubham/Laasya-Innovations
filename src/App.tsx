@@ -27,7 +27,7 @@ import {
 } from './pages/owner/OwnerAcademics';
 import { OwnerEnquiries } from './pages/owner/OwnerEnquiries';
 import { OwnerReports } from './pages/owner/OwnerReports';
-import { OwnerHolidays, OwnerTeachers } from './pages/owner/OwnerOperations';
+import { OwnerHolidays } from './pages/owner/OwnerOperations';
 import { OwnerSettings, OwnerWhatsApp } from './pages/owner/OwnerSettings';
 import { OwnerBilling } from './pages/owner/OwnerBilling';
 import { StudentPortal } from './pages/portal/StudentPortal';
@@ -157,7 +157,7 @@ function AppRoutes() {
   }, []);
 
   const refreshCounts = useCallback(async (role?: string) => {
-    if (role !== 'owner' && role !== 'teacher') {
+    if (role !== 'owner') {
       setPendingFeeCount(0);
       return;
     }
@@ -195,7 +195,7 @@ function AppRoutes() {
     loadAuth();
   }, [loadInstitute, loadAuth]);
 
-  async function handleDemoSwitch(accountKey: 'owner' | 'teacher1' | 'student1' | 'student2' | 'parent1') {
+  async function handleDemoSwitch(accountKey: 'owner' | 'student1' | 'student2' | 'parent1') {
     const res = await apiFetch<{ token?: string }>('/api/auth/demo-switch', {
       method: 'POST',
       body: JSON.stringify({ accountKey }),
@@ -220,7 +220,7 @@ function AppRoutes() {
     );
   }
 
-  const isStaff = user?.role === 'owner' || user?.role === 'teacher';
+  const isStaff = user?.role === 'owner';
 
   return (
     <Routes>
@@ -300,7 +300,6 @@ function AppRoutes() {
                 <Route path="/manage/timetable" element={<OwnerTimetable />} />
                 <Route path="/manage/enquiries" element={<OwnerEnquiries />} />
                 <Route path="/manage/reports" element={<OwnerReports />} />
-                <Route path="/manage/teachers" element={<OwnerTeachers />} />
                 <Route path="/manage/holidays" element={<OwnerHolidays />} />
                 <Route
                   path="/manage/settings"

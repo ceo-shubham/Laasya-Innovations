@@ -274,7 +274,7 @@ app.post('/api/auth/forgot-password', async (c) => {
 
     const emailRes = await sendResendEmail(db, c.env, {
       to: settings.admin_email,
-      subject: `${settings.name} - ${user.role === 'teacher' ? 'Teacher' : 'Admin'} Password Reset OTP`,
+      subject: `${settings.name} - Admin Password Reset OTP`,
       text: adminBody,
       html: `<p><strong>${escapeHtml(settings.name)}</strong><br/>${escapeHtml(settings.address)}<br/>Phone: ${escapeHtml(settings.phone)}<br/>${escapeHtml(settings.hours)}</p><hr/><p><strong>Role:</strong> ${escapeHtml(user.role.toUpperCase())}<br/><strong>Account:</strong> ${escapeHtml(user.name)} (ID: ${escapeHtml(user.login_id)})</p><p><strong>Password Reset OTP:</strong> <span style="font-size:18px;letter-spacing:2px;">${escapeHtml(otpCode)}</span></p><p>Valid for 15 minutes.</p>`,
       purpose: `${user.role}_forgot_password`,
@@ -325,7 +325,6 @@ app.post('/api/auth/demo-switch', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { accountKey?: string };
   const map: Record<string, string> = {
     owner: 'Admin',
-    teacher1: '9885646700',
     student1: '9000111201',
     student2: '9000111203',
     parent1: '9848041101',
@@ -364,7 +363,7 @@ app.get('/api/files/:key{.+}', async (c) => {
   if (fileKey.startsWith('backups/') && user.role !== 'owner') {
     return c.json({ error: 'Access denied' }, 403);
   }
-  if (!fileKey.startsWith('materials/') && user.role !== 'owner' && user.role !== 'teacher') {
+  if (!fileKey.startsWith('materials/') && user.role !== 'owner') {
     return c.json({ error: 'Access denied' }, 403);
   }
   let upstream: Response;

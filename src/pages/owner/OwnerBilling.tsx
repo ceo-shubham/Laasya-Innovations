@@ -30,7 +30,7 @@ const PLANS = [
     limit: 'Unlimited students & multi-branch',
     features: [
       'Everything in Growth',
-      'Multi-teacher Role Permissions',
+      'Dedicated Admin Controls',
       'Priority Onboarding & Data Export',
       'Dedicated Support Desk',
     ],

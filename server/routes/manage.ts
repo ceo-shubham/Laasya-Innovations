@@ -34,7 +34,7 @@ function nextRollNo(db: DatabaseSync): string {
 
 export function createManageRouter(db: DatabaseSync): Router {
   const router = Router();
-  router.use(requireRole(['owner', 'teacher']));
+  router.use(requireRole(['owner']));
 
   // Admin/Teacher Notifications (Student Forgot Password OTPs)
   router.get('/notifications', (_req, res) => {
@@ -1450,7 +1450,7 @@ export function createManageRouter(db: DatabaseSync): Router {
     res.json({ ok: true });
   });
 
-  // 13. Teachers
+  // 13. Single Instructor / Admin Profile (read-only; Admin is the sole teacher)
   router.get('/teachers', (_req, res) => {
     const teachers = db.prepare(`SELECT * FROM teachers ORDER BY name ASC`).all() as Array<Record<string, unknown>>;
     const enriched = teachers.map((t) => {
@@ -1460,51 +1460,6 @@ export function createManageRouter(db: DatabaseSync): Router {
       return { ...t, batches: assignedBatches };
     });
     res.json({ teachers: enriched });
-  });
-
-  router.post('/teachers', (req, res) => {
-    const { name, qualification, specialization, phone, email } = req.body ?? {};
-    if (!name || !specialization) {
-      res.status(400).json({ error: 'name and specialization required' });
-      return;
-    }
-    const id = uid('t');
-    db.prepare(
-      `INSERT INTO teachers (id, name, qualification, specialization, phone, email, status)
-       VALUES (?, ?, ?, ?, ?, ?, 'Active')`
-    ).run(id, name, qualification || 'Instructor', specialization, phone || '', email || '');
-
-    const tLogin = normalizeLoginId(String(phone || email || id));
-    db.prepare(
-      `INSERT OR IGNORE INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
-       VALUES (?, ?, ?, ?, 1, 'teacher', ?, ?, NULL)`
-    ).run(uid('u'), tLogin, String(email || '').trim().toLowerCase(), hashPassword('laasya123'), String(name).trim(), String(phone || '').trim());
-
-    res.status(201).json({ id });
-  });
-
-  router.put('/teachers/:id', (req, res) => {
-    const { name, qualification, specialization, phone, email, status } = req.body ?? {};
-    db.prepare(
-      `UPDATE teachers SET name = ?, qualification = ?, specialization = ?, phone = ?, email = ?, status = ? WHERE id = ?`
-    ).run(name, qualification, specialization, phone, email, status || 'Active', req.params.id);
-    res.json({ ok: true });
-  });
-
-  router.delete('/teachers/:id', (req, res) => {
-    const teacher = db.prepare(`SELECT id, phone, email FROM teachers WHERE id = ?`).get(req.params.id) as
-      | { id: string; phone: string; email: string }
-      | undefined;
-    if (!teacher) {
-      res.status(404).json({ error: 'Teacher not found' });
-      return;
-    }
-    db.prepare(`DELETE FROM teachers WHERE id = ?`).run(teacher.id);
-    const loginId = normalizeLoginId(teacher.phone || teacher.email || teacher.id);
-    if (loginId) {
-      db.prepare(`DELETE FROM users WHERE role = 'teacher' AND LOWER(login_id) = LOWER(?)`).run(loginId);
-    }
-    res.json({ ok: true });
   });
 
   // 14. Holidays

@@ -141,25 +141,18 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
       )
   );
 
-  const teachers = [
-    ['t1', 'Madhu Sir', 'MCA, Senior Instructor', 'MS Office, C-Language', '+91 98856 46700', 'madhu@laasyainnovations.in', 'Active'],
-    ['t2', 'Kiran Kumar', 'M.Tech (CS)', 'Python, MySQL', '+91 94402 18290', 'kiran@laasyainnovations.in', 'Active'],
-    ['t3', 'Anitha Rao', 'M.Sc Data Science', 'NumPy, Pandas, Matplotlib, Power BI', '+91 97014 55320', 'anitha@laasyainnovations.in', 'Active'],
-  ];
-  for (const t of teachers) {
-    stmts.push(
-      db
-        .prepare('INSERT INTO teachers (id, name, qualification, specialization, phone, email, status) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .bind(...t)
-    );
-  }
+  stmts.push(
+    db
+      .prepare('INSERT INTO teachers (id, name, qualification, specialization, phone, email, status) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .bind('t1', 'Madhu Sir', 'MCA, Senior Instructor', 'MS Office, C-Language, Python, MySQL, NumPy, Pandas, Matplotlib, Power BI', '+91 98856 46700', 'official@zenstro.in', 'Active')
+  );
 
   const batches = [
     ['b1', 'LI-MSO', 'MS Office & Computer Fundamentals', JSON.stringify(['MS Office']), 't1', 'Mon - Sat', '09:00', '10:30', 'Lab 1', 2500, 24, 'Active'],
     ['b2', 'LI-CLG', 'C-Language Programming', JSON.stringify(['C-Language']), 't1', 'Mon - Sat', '10:45', '12:15', 'Lab 1', 3000, 24, 'Active'],
-    ['b3', 'LI-PYD', 'Python & MySQL Track', JSON.stringify(['Python', 'MySQL']), 't2', 'Mon - Sat', '14:00', '15:30', 'Lab 2', 4000, 22, 'Active'],
-    ['b4', 'LI-DTA', 'Data Analytics (NumPy, Pandas, Matplotlib)', JSON.stringify(['NumPy', 'Pandas', 'Matplotlib']), 't3', 'Mon - Sat', '16:00', '17:30', 'Lab 2', 4500, 20, 'Active'],
-    ['b5', 'LI-PBI', 'Power BI & Reporting', JSON.stringify(['Power BI', 'MySQL']), 't3', 'Mon - Sat', '17:45', '19:00', 'Lab 1', 4000, 20, 'Active'],
+    ['b3', 'LI-PYD', 'Python & MySQL Track', JSON.stringify(['Python', 'MySQL']), 't1', 'Mon - Sat', '14:00', '15:30', 'Lab 2', 4000, 22, 'Active'],
+    ['b4', 'LI-DTA', 'Data Analytics (NumPy, Pandas, Matplotlib)', JSON.stringify(['NumPy', 'Pandas', 'Matplotlib']), 't1', 'Mon - Sat', '16:00', '17:30', 'Lab 2', 4500, 20, 'Active'],
+    ['b5', 'LI-PBI', 'Power BI & Reporting', JSON.stringify(['Power BI', 'MySQL']), 't1', 'Mon - Sat', '17:45', '19:00', 'Lab 1', 4000, 20, 'Active'],
   ];
   for (const b of batches) {
     stmts.push(
@@ -198,8 +191,7 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
   }
 
   const users = [
-    ['u_owner', 'Admin', 'official@zenstro.in', adminPassHash, 0, 'owner', 'Admin (Director)', '+91 98856 46700', null],
-    ['u_teacher1', '9885646700', 'madhu@laasyainnovations.in', studentPassHash, 0, 'teacher', 'Madhu Sir', '+91 98856 46700', null],
+    ['u_owner', 'Admin', 'official@zenstro.in', adminPassHash, 0, 'owner', 'Admin (Madhu Sir)', '+91 98856 46700', null],
     ['u_student1', '9000111201', 'aarav.reddy@example.com', studentPassHash, 0, 'student', 'Aarav Reddy', '+91 90001 11201', 's1'],
     ['u_student2', '9000111203', '', studentPassHash, 0, 'student', 'Ananya Sharma', '+91 90001 11203', 's2'],
     ['u_parent1', '9848041101', 'parent1@laasyainnovations.in', studentPassHash, 0, 'parent', 'Srinivas Reddy', '+91 98480 41101', 's1'],
@@ -323,9 +315,9 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
   for (const day of weekdays) {
     stmts.push(db.prepare('INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`tt_${slotIdx++}`, 'b1', day, '09:00', '10:30', 'MS Office', 'Lab 1', 'Madhu Sir'));
     stmts.push(db.prepare('INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`tt_${slotIdx++}`, 'b2', day, '10:45', '12:15', 'C-Language', 'Lab 1', 'Madhu Sir'));
-    stmts.push(db.prepare('INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`tt_${slotIdx++}`, 'b3', day, '14:00', '15:30', day === 'Friday' || day === 'Saturday' ? 'MySQL' : 'Python', 'Lab 2', 'Kiran Kumar'));
-    stmts.push(db.prepare('INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`tt_${slotIdx++}`, 'b4', day, '16:00', '17:30', 'NumPy / Pandas / Matplotlib', 'Lab 2', 'Anitha Rao'));
-    stmts.push(db.prepare('INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`tt_${slotIdx++}`, 'b5', day, '17:45', '19:00', 'Power BI', 'Lab 1', 'Anitha Rao'));
+    stmts.push(db.prepare('INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`tt_${slotIdx++}`, 'b3', day, '14:00', '15:30', day === 'Friday' || day === 'Saturday' ? 'MySQL' : 'Python', 'Lab 2', 'Madhu Sir'));
+    stmts.push(db.prepare('INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`tt_${slotIdx++}`, 'b4', day, '16:00', '17:30', 'NumPy / Pandas / Matplotlib', 'Lab 2', 'Madhu Sir'));
+    stmts.push(db.prepare('INSERT INTO timetable_slots (id, batch_id, day_of_week, start_time, end_time, subject, room, teacher_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`tt_${slotIdx++}`, 'b5', day, '17:45', '19:00', 'Power BI', 'Lab 1', 'Madhu Sir'));
   }
 
   stmts.push(db.prepare('INSERT INTO holidays (id, date, title, type) VALUES (?, ?, ?, ?)').bind('hol1', '2026-12-25', 'Christmas Day', 'Public Holiday'));

@@ -37,7 +37,7 @@ export function createApp(db: DatabaseSync) {
       res.status(403).json({ error: 'Access denied' });
       return;
     }
-    if (!fileKey.startsWith('materials/') && role !== 'owner' && role !== 'teacher') {
+    if (!fileKey.startsWith('materials/') && role !== 'owner') {
       res.status(403).json({ error: 'Access denied' });
       return;
     }

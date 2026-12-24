@@ -138,13 +138,7 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     expect(forgotWithEmail.body.deliveredTo).toBe('student_email_and_admin');
   });
 
-  it('routes teacher & Admin forgot-password OTP to official@zenstro.in (not student OTP panel)', async () => {
-    const teacherForgot = await request(app)
-      .post('/api/auth/forgot-password')
-      .send({ identifier: '9885646700' });
-    expect(teacherForgot.status).toBe(200);
-    expect(teacherForgot.body.deliveredTo).toBe('admin_email');
-
+  it('routes Admin forgot-password OTP to official@zenstro.in (not student OTP panel)', async () => {
     const adminForgot = await request(app)
       .post('/api/auth/forgot-password')
       .send({ identifier: 'Admin' });
@@ -156,7 +150,7 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       .get('/api/manage/settings')
       .set('Authorization', `Bearer ${adminLogin.body.token}`);
     expect(settingsRes.body.settings.admin_email).toBe('official@zenstro.in');
-    expect(settingsRes.body.emailLogs.length).toBeGreaterThanOrEqual(2);
+    expect(settingsRes.body.emailLogs.length).toBeGreaterThanOrEqual(1);
     expect(settingsRes.body.emailLogs[0].recipient_email).toBe('official@zenstro.in');
   });
 
@@ -318,7 +312,7 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     expect(badTest.status).toBe(404);
   });
 
-  it('enforces homework enrollment, bearer logout, settings validation, teacher cleanup, and billing checks', async () => {
+  it('enforces homework enrollment, bearer logout, settings validation, Admin-only manage access, and billing checks', async () => {
     const s1Login = await loginWith('9000111201', 'laasya123');
     const s1Token = s1Login.body.token as string;
 
@@ -351,21 +345,22 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       .send({ planName: 'Growth', billingCycle: 'weekly', amount: 100 });
     expect(badBilling.status).toBe(400);
 
-    // Teacher create & delete cleans up user account
+    // Separate multi-teacher creation & demo-switch are removed; /api/manage/* is Admin-only
     const tCreate = await request(app)
       .post('/api/manage/teachers')
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ name: 'Temp Faculty', specialization: 'Python', phone: '9888777666' });
-    expect(tCreate.status).toBe(201);
-    const tLoginBefore = await loginWith('9888777666', 'laasya123');
-    expect(tLoginBefore.status).toBe(200);
+    expect(tCreate.status).toBe(404);
 
-    const tDel = await request(app)
-      .delete(`/api/manage/teachers/${tCreate.body.id}`)
-      .set('Authorization', `Bearer ${adminToken}`);
-    expect(tDel.status).toBe(200);
-    const tLoginAfter = await loginWith('9888777666', 'laasya123');
-    expect(tLoginAfter.status).toBe(401);
+    const teacherSwitch = await request(app)
+      .post('/api/auth/demo-switch')
+      .send({ accountKey: 'teacher1' });
+    expect(teacherSwitch.status).toBe(400);
+
+    const studentManageRes = await request(app)
+      .get('/api/manage/students')
+      .set('Authorization', `Bearer ${s1Token}`);
+    expect(studentManageRes.status).toBe(403);
 
     const logoutRes = await request(app)
       .post('/api/auth/logout')

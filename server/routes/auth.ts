@@ -264,7 +264,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
           'No email is linked to your profile. Your Forgot Password OTP has been sent to the Admin notification panel and next to your account info. Ask your teacher/admin for the OTP.';
       }
     } else {
-      // Teacher or Owner/Admin -> OTP goes to Admin Email (official@zenstro.in) with coaching info
+      // Admin -> OTP goes to Admin Email (official@zenstro.in) with coaching info
       deliveredTo = 'admin_email';
       const adminBody = [
         `${settings.name}`,
@@ -280,7 +280,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
 
       const emailRes = await sendResendEmail(db, {
         to: settings.admin_email,
-        subject: `${settings.name} - ${user.role === 'teacher' ? 'Teacher' : 'Admin'} Password Reset OTP`,
+        subject: `${settings.name} - Admin Password Reset OTP`,
         text: adminBody,
         html: `<p><strong>${escapeHtml(settings.name)}</strong><br/>${escapeHtml(settings.address)}<br/>Phone: ${escapeHtml(settings.phone)}<br/>${escapeHtml(settings.hours)}</p><hr/><p><strong>Role:</strong> ${escapeHtml(user.role.toUpperCase())}<br/><strong>Account:</strong> ${escapeHtml(user.name)} (ID: ${escapeHtml(user.login_id)})</p><p><strong>Password Reset OTP:</strong> <span style="font-size:18px;letter-spacing:2px;">${escapeHtml(otpCode)}</span></p><p>Valid for 15 minutes.</p>`,
         purpose: `${user.role}_forgot_password`,
@@ -358,12 +358,11 @@ export function createAuthRouter(db: DatabaseSync): Router {
     res.json({ ok: true, message: 'Password updated. You can now sign in with your new password.' });
   });
 
-  // Quick Demo Switch (aligned with temporary Admin + 2 students + teacher + parent)
+  // Quick Demo Switch (Admin + 2 students + parent)
   router.post('/auth/demo-switch', (req, res) => {
     const { accountKey } = req.body ?? {};
     const map: Record<string, string> = {
       owner: 'Admin',
-      teacher1: '9885646700',
       student1: '9000111201',
       student2: '9000111203',
       parent1: '9848041101',

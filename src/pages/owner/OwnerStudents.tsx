@@ -453,7 +453,7 @@ export function OwnerStudents() {
         </form>
       </Modal>
 
-      {/* Teacher Reset Student Password Modal */}
+      {/* Admin Reset Student Password Modal */}
       <Modal
         open={Boolean(resetTarget)}
         onClose={() => setResetTarget(null)}

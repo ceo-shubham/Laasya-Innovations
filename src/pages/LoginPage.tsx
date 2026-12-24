@@ -11,7 +11,7 @@ export function LoginPage({
 }: {
   institute: InstituteSettings | null;
   onAuthenticated: () => Promise<void>;
-  onDemoSwitch: (accountKey: 'owner' | 'teacher1' | 'student1' | 'student2' | 'parent1') => Promise<void>;
+  onDemoSwitch: (accountKey: 'owner' | 'student1' | 'student2' | 'parent1') => Promise<void>;
 }) {
   const [identifier, setIdentifier] = useState('Admin');
   const [password, setPassword] = useState('admin123');
@@ -42,7 +42,7 @@ export function LoginPage({
       });
       if (res.token) setAuthToken(res.token);
       await onAuthenticated();
-      navigate(res.user.role === 'owner' || res.user.role === 'teacher' ? '/manage' : '/app');
+      navigate(res.user.role === 'owner' ? '/manage' : '/app');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed');
     } finally {
@@ -50,12 +50,12 @@ export function LoginPage({
     }
   }
 
-  async function handleQuickAccess(key: 'owner' | 'teacher1' | 'student1' | 'student2' | 'parent1') {
+  async function handleQuickAccess(key: 'owner' | 'student1' | 'student2' | 'parent1') {
     setError('');
     setLoading(true);
     try {
       await onDemoSwitch(key);
-      navigate(key === 'owner' || key === 'teacher1' ? '/manage' : '/app');
+      navigate(key === 'owner' ? '/manage' : '/app');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Access failed');
     } finally {
@@ -187,7 +187,7 @@ export function LoginPage({
             <span>Sign In</span>
           </div>
           <p className="mt-1 text-xs text-gray-500">
-            Enter your Login ID (Student mobile number, Teacher mobile, or <span className="font-mono">Admin</span>).
+            Enter your Login ID (Student mobile number or <span className="font-mono">Admin</span>).
           </p>
 
           <form onSubmit={handleSubmit} className="mt-5 space-y-4">
@@ -241,7 +241,7 @@ export function LoginPage({
 
           <div className="mt-6 border-t border-gray-200 pt-5">
             <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">
-              Testing Accounts (2 Students + Staff)
+              Testing Accounts (Admin + 2 Students + Parent)
             </p>
             <div className="mt-3 grid gap-2">
               <button
@@ -252,19 +252,7 @@ export function LoginPage({
               >
                 <div>
                   <p className="font-semibold text-gray-900">Admin (ID: Admin / admin123)</p>
-                  <p className="text-gray-500">Full management access</p>
-                </div>
-                <ArrowRight className="h-4 w-4 text-gray-400" />
-              </button>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => handleQuickAccess('teacher1')}
-                className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
-              >
-                <div>
-                  <p className="font-semibold text-gray-900">Teacher: Madhu Sir (ID: 9885646700)</p>
-                  <p className="text-gray-500">Create students, reset passwords</p>
+                  <p className="text-gray-500">Full management &amp; instructor access</p>
                 </div>
                 <ArrowRight className="h-4 w-4 text-gray-400" />
               </button>
@@ -314,7 +302,7 @@ export function LoginPage({
         open={forgotOpen}
         onClose={() => setForgotOpen(false)}
         title="Forgot Password — OTP Recovery"
-        subtitle="For students, teachers, and Admin."
+        subtitle="For students and Admin."
       >
         {forgotStep === 'request' ? (
           <form onSubmit={handleRequestOtp} className="space-y-4">
@@ -332,8 +320,7 @@ export function LoginPage({
             </div>
             <p className="text-xs text-gray-500">
               Students without an email receive their OTP in the Admin notification panel. Students with an
-              email receive the OTP by email and Admin notification. Teacher and Admin OTPs are sent to the
-              Admin email.
+              email receive the OTP by email and Admin notification. Admin OTPs are sent to the Admin email.
             </p>
             {forgotErr && (
               <p className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">

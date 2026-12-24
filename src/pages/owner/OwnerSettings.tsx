@@ -277,7 +277,7 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
               Admin Email &amp; Resend OTP Delivery
             </h2>
             <p className="mt-0.5 text-xs text-gray-500">
-              Teacher and Admin Forgot Password OTPs (with coaching info) and copies of student email OTPs are
+              Admin Forgot Password OTPs (with coaching info) and copies of student email OTPs are
               forwarded to the Admin email via Resend.
             </p>
           </div>

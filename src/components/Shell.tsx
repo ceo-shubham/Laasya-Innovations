@@ -13,7 +13,6 @@ import {
   CalendarDays,
   UserPlus,
   TrendingUp,
-  GraduationCap,
   CalendarOff,
   Settings,
   CreditCard,
@@ -64,7 +63,7 @@ export function AppShell({
   linkedChildren?: LinkedChild[];
   selectedChildId?: string;
   onSelectChild?: (childId: string) => void;
-  onDemoSwitch: (accountKey: 'owner' | 'teacher1' | 'student1' | 'student2' | 'parent1') => Promise<void>;
+  onDemoSwitch: (accountKey: 'owner' | 'student1' | 'student2' | 'parent1') => Promise<void>;
   onLogout: () => Promise<void>;
   children: React.ReactNode;
 }) {
@@ -74,7 +73,7 @@ export function AppShell({
   const location = useLocation();
   const navigate = useNavigate();
 
-  const isStaff = user.role === 'owner' || user.role === 'teacher';
+  const isStaff = user.role === 'owner';
 
   useEffect(() => {
     if (!isStaff) return;
@@ -120,7 +119,6 @@ export function AppShell({
       items: [
         { to: '/manage/notices', label: 'Notices', icon: Bell },
         { to: '/manage/timetable', label: 'Timetable', icon: CalendarDays },
-        { to: '/manage/teachers', label: 'Teachers', icon: GraduationCap },
         { to: '/manage/holidays', label: 'Holidays', icon: CalendarOff },
       ],
     },
@@ -181,13 +179,11 @@ export function AppShell({
   const activeSwitchKey =
     user.role === 'owner'
       ? 'owner'
-      : user.role === 'teacher'
-        ? 'teacher1'
-        : user.role === 'parent'
-          ? 'parent1'
-          : user.loginId === '9000111203'
-            ? 'student2'
-            : 'student1';
+      : user.role === 'parent'
+        ? 'parent1'
+        : user.loginId === '9000111203'
+          ? 'student2'
+          : 'student1';
 
   const renderNavContent = (onItemClick?: () => void) => (
     <div className="flex h-full flex-col">
@@ -198,11 +194,9 @@ export function AppShell({
         <p className="truncate text-[11px] text-gray-500">
           {user.role === 'owner'
             ? 'Admin'
-            : user.role === 'teacher'
-              ? 'Faculty'
-              : user.role === 'student'
-                ? 'Student'
-                : 'Parent'}
+            : user.role === 'student'
+              ? 'Student'
+              : 'Parent'}
         </p>
       </div>
 
@@ -462,15 +456,14 @@ export function AppShell({
                   aria-label="Switch portal role"
                   value={activeSwitchKey}
                   onChange={async (e) => {
-                    const key = e.target.value as 'owner' | 'teacher1' | 'student1' | 'student2' | 'parent1';
+                    const key = e.target.value as 'owner' | 'student1' | 'student2' | 'parent1';
                     await onDemoSwitch(key);
-                    if (key === 'owner' || key === 'teacher1') navigate('/manage');
+                    if (key === 'owner') navigate('/manage');
                     else navigate('/app');
                   }}
                   className="h-8 max-w-[160px] truncate whitespace-nowrap rounded-md border border-gray-300 bg-white px-2.5 text-xs font-medium text-gray-800 focus:border-[var(--brand-primary)] focus:outline-none sm:max-w-none"
                 >
                   <option value="owner">Admin</option>
-                  <option value="teacher1">Teacher: Madhu Sir</option>
                   <option value="student1">Student: Aarav Reddy</option>
                   <option value="student2">Student: Ananya Sharma</option>
                   <option value="parent1">Parent: Srinivas Reddy</option>

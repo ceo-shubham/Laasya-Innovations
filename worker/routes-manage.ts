@@ -43,8 +43,8 @@ export function registerManageRoutes(
   app.use('/api/manage/*', async (c, next) => {
     const user = c.get('user');
     if (!user) return c.json({ error: 'Authentication required' }, 401);
-    if (user.role !== 'owner' && user.role !== 'teacher') {
-      return c.json({ error: 'Access denied: staff role required' }, 403);
+    if (user.role !== 'owner') {
+      return c.json({ error: 'Access denied: Admin role required' }, 403);
     }
     await next();
   });
@@ -1265,7 +1265,7 @@ export function registerManageRoutes(
     return c.json({ ok: true });
   });
 
-  // Teachers
+  // Single Instructor / Admin Profile (read-only; Admin is the sole teacher)
   app.get('/api/manage/teachers', async (c) => {
     const db = c.env.DB;
     const teachers = (await db.prepare(`SELECT * FROM teachers ORDER BY name ASC`).all<Record<string, unknown>>()).results;
@@ -1275,44 +1275,6 @@ export function registerManageRoutes(
       enriched.push({ ...t, batches: assignedBatches });
     }
     return c.json({ teachers: enriched });
-  });
-
-  app.post('/api/manage/teachers', async (c) => {
-    const db = c.env.DB;
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, string>;
-    if (!body.name || !body.specialization) return c.json({ error: 'name and specialization required' }, 400);
-    const id = uid('t');
-    await db
-      .prepare(`INSERT INTO teachers (id, name, qualification, specialization, phone, email, status) VALUES (?, ?, ?, ?, ?, ?, 'Active')`)
-      .bind(id, body.name, body.qualification || 'Instructor', body.specialization, body.phone || '', body.email || '')
-      .run();
-    const tLogin = normalizeLoginId(String(body.phone || body.email || id));
-    await db
-      .prepare(`INSERT OR IGNORE INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id) VALUES (?, ?, ?, ?, 1, 'teacher', ?, ?, NULL)`)
-      .bind(uid('u'), tLogin, String(body.email || '').trim().toLowerCase(), hashPassword('laasya123'), body.name.trim(), body.phone || '')
-      .run();
-    return c.json({ id }, 201);
-  });
-
-  app.put('/api/manage/teachers/:id', async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, string>;
-    await c.env.DB.prepare(`UPDATE teachers SET name = ?, qualification = ?, specialization = ?, phone = ?, email = ?, status = ? WHERE id = ?`)
-      .bind(body.name, body.qualification, body.specialization, body.phone, body.email, body.status || 'Active', c.req.param('id'))
-      .run();
-    return c.json({ ok: true });
-  });
-
-  app.delete('/api/manage/teachers/:id', async (c) => {
-    const teacher = await c.env.DB.prepare(`SELECT id, phone, email FROM teachers WHERE id = ?`)
-      .bind(c.req.param('id'))
-      .first<{ id: string; phone: string; email: string }>();
-    if (!teacher) return c.json({ error: 'Teacher not found' }, 404);
-    await c.env.DB.prepare(`DELETE FROM teachers WHERE id = ?`).bind(teacher.id).run();
-    const loginId = normalizeLoginId(teacher.phone || teacher.email || teacher.id);
-    if (loginId) {
-      await c.env.DB.prepare(`DELETE FROM users WHERE role = 'teacher' AND LOWER(login_id) = LOWER(?)`).bind(loginId).run();
-    }
-    return c.json({ ok: true });
   });
 
   // Holidays
