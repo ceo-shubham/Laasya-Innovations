@@ -313,7 +313,7 @@ export function LiveRegisterPage() {
 
               <div>
                 <label className="block text-xs font-medium text-gray-700">
-                  1. Courses You Are Currently Enrolled In <span className="text-red-600">*</span>
+                  Courses You Are Currently Enrolled In <span className="text-red-600">*</span>
                 </label>
                 <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {availableCourses.map((course) => {
@@ -339,7 +339,7 @@ export function LiveRegisterPage() {
               {batches.length > 0 && selectedCourses.length > 0 && (
                 <div>
                   <label className="block text-xs font-medium text-gray-700">
-                    2. Select Your Batch &amp; Timing
+                    Select Your Batch &amp; Timing
                   </label>
                   {matchingBatches.length === 0 ? (
                     <div className="mt-2 space-y-2">
