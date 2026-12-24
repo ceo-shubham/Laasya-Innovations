@@ -39,6 +39,8 @@ interface BatchOption {
   id: string;
   code: string;
   name: string;
+  start_time?: string;
+  end_time?: string;
   courses: string[];
 }
 
@@ -55,7 +57,6 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<LiveRegItem | null>(null);
-  const [batchOverrides, setBatchOverrides] = useState<Record<string, string[]>>({});
   const [copiedLink, setCopiedLink] = useState(false);
 
   async function load() {
@@ -109,18 +110,6 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
     }
   }
 
-  function getBatchSelection(reg: LiveRegItem): string[] {
-    return batchOverrides[reg.id] ?? reg.batchIds;
-  }
-
-  function toggleBatchForReg(reg: LiveRegItem, batchId: string) {
-    const current = getBatchSelection(reg);
-    const next = current.includes(batchId)
-      ? current.filter((b) => b !== batchId)
-      : [...current, batchId];
-    setBatchOverrides((prev) => ({ ...prev, [reg.id]: next }));
-  }
-
   async function handleApprove(reg: LiveRegItem) {
     setBusyId(reg.id);
     setError('');
@@ -133,7 +122,7 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
         parentLoginId: string;
       }>(`/api/manage/live-registrations/${reg.id}/approve`, {
         method: 'POST',
-        body: JSON.stringify({ batchIds: getBatchSelection(reg) }),
+        body: JSON.stringify({ batchIds: reg.batchIds }),
       });
       setFeedback(
         `Approved ${reg.name} (${res.rollNo}). Student ID: ${res.loginId} | Parent ID: ${res.parentLoginId} | Temp Password (both): ${res.tempPassword}. First login prompts for a new personal password.`
@@ -314,7 +303,9 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
       ) : (
         <div className="space-y-3">
           {list.map((reg) => {
-            const selectedBatches = getBatchSelection(reg);
+            const regBatches = reg.batchIds
+              .map((id) => batches.find((b) => b.id === id))
+              .filter((b): b is BatchOption => Boolean(b));
             return (
               <Card key={reg.id}>
                 <div className="grid gap-4 lg:grid-cols-12">
@@ -332,22 +323,25 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
 
                     <div className="grid gap-x-6 gap-y-1 text-xs text-gray-700 sm:grid-cols-2">
                       <p>
-                        <span className="text-gray-500">Student ID:</span>{' '}
-                        <span className="font-mono font-semibold">{reg.phone}</span> ·{' '}
-                        <span className="text-gray-500">Parent ID:</span>{' '}
-                        <span className="font-mono font-semibold">P{reg.phone}</span>
+                        <span className="text-gray-500">Mobile:</span>{' '}
+                        <span className="font-mono font-semibold">{reg.phone}</span>
                       </p>
-                      <p>
-                        <span className="text-gray-500">Initial Password (both):</span>{' '}
-                        <span className="font-mono">{reg.phone.slice(-4)}</span> (last 4 digits)
-                      </p>
-                      <p>
-                        <span className="text-gray-500">Guardian:</span> {reg.parent_name} (
-                        <span className="font-mono">{reg.parent_phone}</span>)
-                      </p>
-                      <p>
-                        <span className="text-gray-500">Email:</span> {reg.email || 'Not provided'}
-                      </p>
+                      {(reg.parent_name || reg.parent_phone) && (
+                        <p>
+                          <span className="text-gray-500">Guardian:</span> {reg.parent_name}
+                          {reg.parent_phone ? (
+                            <>
+                              {' '}
+                              (<span className="font-mono">{reg.parent_phone}</span>)
+                            </>
+                          ) : null}
+                        </p>
+                      )}
+                      {reg.email && (
+                        <p>
+                          <span className="text-gray-500">Email:</span> {reg.email}
+                        </p>
+                      )}
                       {reg.qualification_or_school && (
                         <p>
                           <span className="text-gray-500">College/Qualification:</span>{' '}
@@ -355,7 +349,7 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
                         </p>
                       )}
                       {reg.address && (
-                        <p>
+                        <p className="sm:col-span-2">
                           <span className="text-gray-500">Address:</span> {reg.address}
                         </p>
                       )}
@@ -375,37 +369,25 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
                       </div>
                     )}
 
+                    {regBatches.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="text-[11px] font-medium text-gray-500">Selected Batch(es):</span>
+                        {regBatches.map((b) => (
+                          <span
+                            key={b.id}
+                            className="rounded border border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-primary)]"
+                          >
+                            {b.code} — {b.name}
+                            {b.start_time && b.end_time ? ` (${b.start_time} - ${b.end_time})` : ''}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
                     {reg.notes && (
                       <p className="rounded border border-gray-100 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-600">
                         Note: {reg.notes}
                       </p>
-                    )}
-
-                    {reg.status === 'pending' && batches.length > 0 && (
-                      <div className="pt-2">
-                        <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-                          Assign Batches Upon Approval
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {batches.map((b) => {
-                            const active = selectedBatches.includes(b.id);
-                            return (
-                              <button
-                                key={b.id}
-                                type="button"
-                                onClick={() => toggleBatchForReg(reg, b.id)}
-                                className={`rounded border px-2 py-1 text-[11px] font-medium transition ${
-                                  active
-                                    ? 'border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] text-[var(--brand-primary)]'
-                                    : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
-                                }`}
-                              >
-                                {b.code} ({b.name})
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
                     )}
                   </div>
 
@@ -471,28 +453,61 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
                 <span className="font-semibold">Student Name:</span> {deleteTarget.name}
               </p>
               <p>
-                <span className="font-semibold">Student Mobile:</span>{' '}
+                <span className="font-semibold">Mobile:</span>{' '}
                 <span className="font-mono">{deleteTarget.phone}</span>
               </p>
-              <p>
-                <span className="font-semibold">Email:</span> {deleteTarget.email || 'Not provided'}
-              </p>
-              <p>
-                <span className="font-semibold">Guardian:</span> {deleteTarget.parent_name} (
-                <span className="font-mono">{deleteTarget.parent_phone}</span>)
-              </p>
-              <p>
-                <span className="font-semibold">Selected Courses:</span>{' '}
-                {deleteTarget.courses.join(', ') || 'None'}
-              </p>
-              <p>
-                <span className="font-semibold">College/Qualification:</span>{' '}
-                {deleteTarget.qualification_or_school || 'Not provided'}
-              </p>
-              <p>
-                <span className="font-semibold">Address:</span>{' '}
-                {deleteTarget.address || 'Not provided'}
-              </p>
+              {deleteTarget.email && (
+                <p>
+                  <span className="font-semibold">Email:</span> {deleteTarget.email}
+                </p>
+              )}
+              {(deleteTarget.parent_name || deleteTarget.parent_phone) && (
+                <p>
+                  <span className="font-semibold">Guardian:</span> {deleteTarget.parent_name}
+                  {deleteTarget.parent_phone ? (
+                    <>
+                      {' '}
+                      (<span className="font-mono">{deleteTarget.parent_phone}</span>)
+                    </>
+                  ) : null}
+                </p>
+              )}
+              {deleteTarget.courses.length > 0 && (
+                <p>
+                  <span className="font-semibold">Selected Courses:</span>{' '}
+                  {deleteTarget.courses.join(', ')}
+                </p>
+              )}
+              {deleteTarget.batchIds.length > 0 && (
+                <p>
+                  <span className="font-semibold">Selected Batch(es):</span>{' '}
+                  {deleteTarget.batchIds
+                    .map((id) => batches.find((b) => b.id === id))
+                    .filter((b): b is BatchOption => Boolean(b))
+                    .map((b) =>
+                      b.start_time && b.end_time
+                        ? `${b.code} — ${b.name} (${b.start_time} - ${b.end_time})`
+                        : `${b.code} — ${b.name}`
+                    )
+                    .join(', ')}
+                </p>
+              )}
+              {deleteTarget.qualification_or_school && (
+                <p>
+                  <span className="font-semibold">College/Qualification:</span>{' '}
+                  {deleteTarget.qualification_or_school}
+                </p>
+              )}
+              {deleteTarget.address && (
+                <p>
+                  <span className="font-semibold">Address:</span> {deleteTarget.address}
+                </p>
+              )}
+              {deleteTarget.notes && (
+                <p>
+                  <span className="font-semibold">Notes:</span> {deleteTarget.notes}
+                </p>
+              )}
               <p>
                 <span className="font-semibold">Submitted At:</span>{' '}
                 {formatDateTime(deleteTarget.created_at)}
