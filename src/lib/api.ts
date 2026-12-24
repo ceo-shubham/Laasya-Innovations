@@ -39,6 +39,15 @@ export interface InstituteSettings {
   resend_from_email?: string;
   b2_configured?: boolean;
   b2_bucket_name?: string;
+  live_registration_enabled?: number;
+  live_registration_expires_at?: string | null;
+}
+
+export interface LiveRegistrationState {
+  enabled: boolean;
+  isOpen: boolean;
+  expiresAt: string | null;
+  daysRemaining: number;
 }
 
 export const COURSES_LIST = [

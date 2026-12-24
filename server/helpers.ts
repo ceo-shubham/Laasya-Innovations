@@ -55,6 +55,69 @@ export function generateReceiptNo(): string {
   return `RCPT-${year}-${crypto.randomInt(100000, 1000000)}`;
 }
 
+export function generateUtrCode(): string {
+  return `UTR${Date.now().toString().slice(-9)}${crypto.randomInt(100, 1000)}`;
+}
+
+export function isDemoModeEnabled(): boolean {
+  return process.env.ALLOW_DEMO_SWITCH === 'true';
+}
+
+export function getLiveRegistrationState(settings?: {
+  live_registration_enabled?: number | null;
+  live_registration_expires_at?: string | null;
+} | null) {
+  const enabled = Boolean(settings?.live_registration_enabled ?? 1);
+  const expiresAt = settings?.live_registration_expires_at || null;
+  const nowMs = Date.now();
+  const expiresMs = expiresAt ? new Date(expiresAt).getTime() : null;
+  const notExpired = expiresMs === null || (!Number.isNaN(expiresMs) && expiresMs > nowMs);
+  const isOpen = enabled && notExpired;
+  const daysRemaining =
+    isOpen && expiresMs !== null
+      ? Math.max(0, Math.ceil((expiresMs - nowMs) / (24 * 60 * 60 * 1000)))
+      : 0;
+  return { enabled, isOpen, expiresAt, daysRemaining };
+}
+
+export function getClientIp(req: Request): string {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
+  return req.ip || 'unknown';
+}
+
+export function checkRateLimit(
+  db: DatabaseSync,
+  key: string,
+  limit: number,
+  windowMs: number
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const row = db
+    .prepare(`SELECT count, reset_at FROM rate_limits WHERE key = ?`)
+    .get(key) as { count: number; reset_at: string } | undefined;
+  if (!row || new Date(row.reset_at).getTime() <= now) {
+    const resetAt = new Date(now + windowMs).toISOString();
+    db.prepare(
+      `INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?)
+       ON CONFLICT(key) DO UPDATE SET count = 1, reset_at = excluded.reset_at`
+    ).run(key, resetAt);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (row.count >= limit) {
+    const retryAfterSec = Math.max(1, Math.ceil((new Date(row.reset_at).getTime() - now) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
+  db.prepare(`UPDATE rate_limits SET count = count + 1 WHERE key = ?`).run(key);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function resetRateLimit(db: DatabaseSync, key: string): void {
+  db.prepare(`DELETE FROM rate_limits WHERE key = ?`).run(key);
+}
+
 export function safeParseJsonArray(raw: unknown): string[] {
   try {
     const parsed = JSON.parse(String(raw ?? '[]'));

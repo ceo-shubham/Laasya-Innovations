@@ -5,6 +5,8 @@ import {
   buildStudentProgressReport,
   buildStudentTestRows,
   createAlert,
+  generateUtrCode,
+  isDemoModeEnabled,
   recordWhatsApp,
   requireRole,
   uid,
@@ -14,6 +16,16 @@ import {
 export function createStudentRouter(db: DatabaseSync): Router {
   const router = Router();
   router.use(requireRole('student'));
+  router.use((req: AuthedRequest, res, next) => {
+    if (req.user?.mustChangePassword) {
+      res.status(403).json({
+        error: 'Password change required before accessing portal.',
+        mustChangePassword: true,
+      });
+      return;
+    }
+    next();
+  });
 
   function getMyStudentId(req: AuthedRequest): string | null {
     return req.user?.linkedStudentId || null;
@@ -209,16 +221,35 @@ export function createStudentRouter(db: DatabaseSync): Router {
     const campusLng = Number(session.campus_lng);
     const radiusM = Number(session.radius_m);
 
-    // Determine coordinates based on mode or passed lat/lng
-    let scanLat = typeof lat === 'number' ? lat : campusLat;
-    let scanLng = typeof lng === 'number' ? lng : campusLng;
+    // Determine coordinates: simulated 'inside_campus' only allowed when demo mode is enabled
+    let scanLat: number;
+    let scanLng: number;
     if (mode === 'outside_campus') {
-      // ~1.8 km away from campus
+      // ~1.8 km away from campus (always rejected by geofence)
       scanLat = campusLat + 0.0145;
       scanLng = campusLng + 0.0082;
     } else if (mode === 'inside_campus') {
+      if (!isDemoModeEnabled()) {
+        res.status(403).json({ error: 'Simulated campus scan is disabled in production. Use device GPS.' });
+        return;
+      }
       scanLat = campusLat + 0.00012;
       scanLng = campusLng + 0.0001;
+    } else if (
+      typeof lat === 'number' &&
+      typeof lng === 'number' &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180
+    ) {
+      scanLat = lat;
+      scanLng = lng;
+    } else {
+      res.status(400).json({ error: 'Valid GPS coordinates (lat, lng) are required to scan campus QR.' });
+      return;
     }
 
     const distanceM = haversineMeters(scanLat, scanLng, campusLat, campusLng);
@@ -311,6 +342,16 @@ export function createStudentRouter(db: DatabaseSync): Router {
 export function createParentRouter(db: DatabaseSync): Router {
   const router = Router();
   router.use(requireRole('parent'));
+  router.use((req: AuthedRequest, res, next) => {
+    if (req.user?.mustChangePassword) {
+      res.status(403).json({
+        error: 'Password change required before accessing portal.',
+        mustChangePassword: true,
+      });
+      return;
+    }
+    next();
+  });
 
   function verifyLinkedChild(parentUserId: string, childId: string): boolean {
     const row = db
@@ -470,9 +511,7 @@ export function createParentRouter(db: DatabaseSync): Router {
       return;
     }
 
-    const utr =
-      String(req.body?.utr || '').trim() ||
-      `UTR${Date.now().toString().slice(-9)}${Math.floor(100 + Math.random() * 899)}`;
+    const utr = String(req.body?.utr || '').trim() || generateUtrCode();
     const now = new Date().toISOString();
 
     db.prepare(

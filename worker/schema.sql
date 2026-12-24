@@ -18,7 +18,9 @@ CREATE TABLE IF NOT EXISTS institute_settings (
   billing_cycle TEXT NOT NULL DEFAULT 'monthly',
   admin_email TEXT NOT NULL DEFAULT 'official@zenstro.in',
   resend_api_key TEXT DEFAULT '',
-  resend_from_email TEXT NOT NULL DEFAULT 'Laasya Innovations <onboarding@resend.dev>'
+  resend_from_email TEXT NOT NULL DEFAULT 'Laasya Innovations <onboarding@resend.dev>',
+  live_registration_enabled INTEGER NOT NULL DEFAULT 1,
+  live_registration_expires_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -50,6 +52,7 @@ CREATE TABLE IF NOT EXISTS password_reset_otps (
   otp_code TEXT NOT NULL,
   delivered_to TEXT NOT NULL,
   used INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -304,4 +307,28 @@ CREATE TABLE IF NOT EXISTS billing_invoices (
   transaction_ref TEXT NOT NULL,
   status TEXT NOT NULL,
   created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS live_registrations (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  parent_name TEXT NOT NULL DEFAULT '',
+  parent_phone TEXT NOT NULL DEFAULT '',
+  batch_ids_json TEXT NOT NULL DEFAULT '[]',
+  courses_json TEXT NOT NULL DEFAULT '[]',
+  address TEXT NOT NULL DEFAULT '',
+  qualification_or_school TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('pending', 'approved')) DEFAULT 'pending',
+  approved_student_id TEXT,
+  created_at TEXT NOT NULL,
+  reviewed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  reset_at TEXT NOT NULL
 );

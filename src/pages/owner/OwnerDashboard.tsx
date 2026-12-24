@@ -8,10 +8,12 @@ import {
   QrCode,
   ClipboardCheck,
   UserPlus,
+  UserCheck,
+  Power,
   ArrowRight,
   CheckCircle2,
 } from 'lucide-react';
-import { apiFetch, formatDate, formatINR } from '../../lib/api';
+import { apiFetch, formatDate, formatINR, type LiveRegistrationState } from '../../lib/api';
 import { Button, Card, PageHeader, StatCard, StatusBadge } from '../../components/UI';
 
 interface DashboardData {
@@ -26,7 +28,9 @@ interface DashboardData {
     dueFeesTotal: number;
     dueFeesCount: number;
     absentTodayCount: number;
+    pendingLiveRegistrationsCount?: number;
   };
+  liveRegistration?: LiveRegistrationState & { pendingCount: number };
   todayClasses: Array<{
     id: string;
     code: string;
@@ -81,6 +85,7 @@ export function OwnerDashboard({ onRefreshCounts }: { onRefreshCounts: () => voi
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [togglingLiveReg, setTogglingLiveReg] = useState(false);
   const navigate = useNavigate();
 
   async function load() {
@@ -108,6 +113,20 @@ export function OwnerDashboard({ onRefreshCounts }: { onRefreshCounts: () => voi
       onRefreshCounts();
     } finally {
       setVerifyingId(null);
+    }
+  }
+
+  async function toggleLiveRegistration(enabled: boolean) {
+    setTogglingLiveReg(true);
+    try {
+      await apiFetch('/api/manage/live-registrations/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ enabled, resetWindow30Days: enabled && !data?.liveRegistration?.isOpen }),
+      });
+      await load();
+      onRefreshCounts();
+    } finally {
+      setTogglingLiveReg(false);
     }
   }
 
@@ -148,6 +167,55 @@ export function OwnerDashboard({ onRefreshCounts }: { onRefreshCounts: () => voi
           </>
         }
       />
+
+      {/* Live Student Self-Registration Quick Control */}
+      {data.liveRegistration && (
+        <Card>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <UserCheck className="h-4 w-4 text-[var(--brand-primary)]" />
+                <span className="text-sm font-semibold text-gray-900">
+                  Live Student Registration (30-Day Window)
+                </span>
+                <StatusBadge
+                  status={data.liveRegistration.isOpen ? 'active' : 'closed'}
+                  label={
+                    data.liveRegistration.isOpen
+                      ? `ON · ${data.liveRegistration.daysRemaining}d left`
+                      : 'OFF'
+                  }
+                />
+                {data.liveRegistration.pendingCount > 0 && (
+                  <StatusBadge
+                    status="pending_verification"
+                    label={`${data.liveRegistration.pendingCount} Pending Approval`}
+                  />
+                )}
+              </div>
+              <p className="text-xs text-gray-600">
+                {data.liveRegistration.isOpen
+                  ? 'Students can self-register from the Login page. Approve genuine students to auto-enable their portal (ID: mobile, Temp Pass: last 4 digits).'
+                  : 'Turn ON to let up to 200 existing students submit their registration details for your approval.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant={data.liveRegistration.isOpen ? 'outline' : 'primary'}
+                disabled={togglingLiveReg}
+                onClick={() => toggleLiveRegistration(!data.liveRegistration?.isOpen)}
+              >
+                <Power className="h-3.5 w-3.5" />
+                {data.liveRegistration.isOpen ? 'Turn OFF' : 'Turn ON'}
+              </Button>
+              <Button size="sm" onClick={() => navigate('/manage/live-registrations')}>
+                Open Panel ({data.liveRegistration.pendingCount})
+              </Button>
+            </div>
+          </div>
+        </Card>
+      )}
 
       {/* Top Metrics */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

@@ -1,20 +1,30 @@
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Lock, MapPin, Phone, Clock, ShieldCheck, ArrowRight, KeyRound } from 'lucide-react';
-import { apiFetch, COURSES_LIST, setAuthToken, type InstituteSettings } from '../lib/api';
+import { Lock, MapPin, Phone, Clock, ShieldCheck, ArrowRight, KeyRound, UserCheck } from 'lucide-react';
+import {
+  apiFetch,
+  COURSES_LIST,
+  setAuthToken,
+  type InstituteSettings,
+  type LiveRegistrationState,
+} from '../lib/api';
 import { Button, Card, Modal } from '../components/UI';
 
 export function LoginPage({
   institute,
+  demoMode = false,
+  liveRegistration = null,
   onAuthenticated,
   onDemoSwitch,
 }: {
   institute: InstituteSettings | null;
+  demoMode?: boolean;
+  liveRegistration?: LiveRegistrationState | null;
   onAuthenticated: () => Promise<void>;
   onDemoSwitch: (accountKey: 'owner' | 'student1' | 'student2' | 'parent1') => Promise<void>;
 }) {
-  const [identifier, setIdentifier] = useState('Admin');
-  const [password, setPassword] = useState('admin123');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -169,22 +179,51 @@ export function LoginPage({
           </div>
 
           <div className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 pt-4 text-xs text-gray-500">
-            <span>New student or looking for a demo class?</span>
-            <Link
-              to="/enquire"
-              className="inline-flex items-center gap-1 font-medium text-[var(--brand-primary)] hover:underline"
-            >
-              Open Admissions Enquiry Form
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
+            <span>New enquiry or existing coaching student?</span>
+            <div className="flex flex-wrap items-center gap-4">
+              {liveRegistration?.isOpen && (
+                <Link
+                  to="/live-register"
+                  className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline"
+                >
+                  <UserCheck className="h-3.5 w-3.5" />
+                  Live Registration ({liveRegistration.daysRemaining}d left)
+                </Link>
+              )}
+              <Link
+                to="/enquire"
+                className="inline-flex items-center gap-1 font-medium text-[var(--brand-primary)] hover:underline"
+              >
+                Admissions Enquiry Form
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
           </div>
         </div>
 
-        {/* Right: Sign In & Forgot Password */}
+        {/* Right: Sign In, Live Registration & Forgot Password */}
         <Card className="lg:col-span-5">
-          <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
-            <Lock className="h-4 w-4 text-gray-500" />
-            <span>Sign In</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+              <Lock className="h-4 w-4 text-gray-500" />
+              <span>Sign In</span>
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              {liveRegistration?.isOpen && (
+                <Link
+                  to="/live-register"
+                  className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-800 hover:bg-emerald-100"
+                >
+                  Live Registration
+                </Link>
+              )}
+              <Link
+                to="/enquire"
+                className="rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1 font-medium text-gray-700 hover:bg-gray-100"
+              >
+                Enquiry
+              </Link>
+            </div>
           </div>
           <p className="mt-1 text-xs text-gray-500">
             Enter your Login ID (Student mobile number or <span className="font-mono">Admin</span>).
@@ -239,61 +278,63 @@ export function LoginPage({
             </Button>
           </form>
 
-          <div className="mt-6 border-t border-gray-200 pt-5">
-            <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">
-              Testing Accounts (Admin + 2 Students + Parent)
-            </p>
-            <div className="mt-3 grid gap-2">
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => handleQuickAccess('owner')}
-                className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
-              >
-                <div>
-                  <p className="font-semibold text-gray-900">Admin (ID: Admin / admin123)</p>
-                  <p className="text-gray-500">Full management &amp; instructor access</p>
-                </div>
-                <ArrowRight className="h-4 w-4 text-gray-400" />
-              </button>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => handleQuickAccess('student1')}
-                className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
-              >
-                <div>
-                  <p className="font-semibold text-gray-900">Student 1: Aarav Reddy (9000111201)</p>
-                  <p className="text-gray-500">Email added · Python &amp; Data Analytics</p>
-                </div>
-                <ArrowRight className="h-4 w-4 text-gray-400" />
-              </button>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => handleQuickAccess('student2')}
-                className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
-              >
-                <div>
-                  <p className="font-semibold text-gray-900">Student 2: Ananya Sharma (9000111203)</p>
-                  <p className="text-gray-500">No email · OTP goes to Admin panel</p>
-                </div>
-                <ArrowRight className="h-4 w-4 text-gray-400" />
-              </button>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => handleQuickAccess('parent1')}
-                className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
-              >
-                <div>
-                  <p className="font-semibold text-gray-900">Parent: Srinivas Reddy (9848041101)</p>
-                  <p className="text-gray-500">Linked to Aarav Reddy</p>
-                </div>
-                <ArrowRight className="h-4 w-4 text-gray-400" />
-              </button>
+          {demoMode && (
+            <div className="mt-6 border-t border-gray-200 pt-5">
+              <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+                Testing Accounts (Admin + 2 Students + Parent)
+              </p>
+              <div className="mt-3 grid gap-2">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickAccess('owner')}
+                  className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
+                >
+                  <div>
+                    <p className="font-semibold text-gray-900">Admin (ID: Admin / admin123)</p>
+                    <p className="text-gray-500">Full management &amp; instructor access</p>
+                  </div>
+                  <ArrowRight className="h-4 w-4 text-gray-400" />
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickAccess('student1')}
+                  className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
+                >
+                  <div>
+                    <p className="font-semibold text-gray-900">Student 1: Aarav Reddy (9000111201)</p>
+                    <p className="text-gray-500">Email added · Python &amp; Data Analytics</p>
+                  </div>
+                  <ArrowRight className="h-4 w-4 text-gray-400" />
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickAccess('student2')}
+                  className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
+                >
+                  <div>
+                    <p className="font-semibold text-gray-900">Student 2: Ananya Sharma (9000111203)</p>
+                    <p className="text-gray-500">No email · OTP goes to Admin panel</p>
+                  </div>
+                  <ArrowRight className="h-4 w-4 text-gray-400" />
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleQuickAccess('parent1')}
+                  className="flex items-center justify-between rounded-md border border-gray-200 bg-white px-3 py-2 text-left text-xs hover:bg-gray-50"
+                >
+                  <div>
+                    <p className="font-semibold text-gray-900">Parent: Srinivas Reddy (9848041101)</p>
+                    <p className="text-gray-500">Linked to Aarav Reddy</p>
+                  </div>
+                  <ArrowRight className="h-4 w-4 text-gray-400" />
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </Card>
       </div>
 
@@ -355,11 +396,11 @@ export function LoginPage({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-gray-700">New Password</label>
+              <label className="block text-xs font-medium text-gray-700">New Password (min 6 characters)</label>
               <input
                 type="password"
                 required
-                minLength={4}
+                minLength={6}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
@@ -370,7 +411,7 @@ export function LoginPage({
               <input
                 type="password"
                 required
-                minLength={4}
+                minLength={6}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"

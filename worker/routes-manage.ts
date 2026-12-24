@@ -7,6 +7,7 @@ import {
   normalizeLoginId,
   todayISO,
   uid,
+  verifyPassword,
 } from './db';
 import {
   buildStudentProgressReport,
@@ -15,6 +16,8 @@ import {
   generateReceiptNo,
   generateSessionCode,
   getB2Config,
+  getLiveRegistrationState,
+  parseCookies,
   recordWhatsApp,
   sendResendEmail,
   type Env,
@@ -46,6 +49,9 @@ export function registerManageRoutes(
     if (user.role !== 'owner') {
       return c.json({ error: 'Access denied: Admin role required' }, 403);
     }
+    if (user.mustChangePassword) {
+      return c.json({ error: 'Password change required before accessing admin portal.', mustChangePassword: true }, 403);
+    }
     await next();
   });
 
@@ -62,7 +68,23 @@ export function registerManageRoutes(
         .bind(nowIso)
         .all()
     ).results;
-    return c.json({ studentOtps });
+    const pendingRaw = (
+      await c.env.DB.prepare(
+        `SELECT id, name, phone, email, parent_name as parentName, parent_phone as parentPhone,
+                courses_json, batch_ids_json, created_at as createdAt
+         FROM live_registrations WHERE status = 'pending' ORDER BY created_at DESC`
+      ).all<Record<string, unknown>>()
+    ).results;
+    const pendingLiveRegistrations = pendingRaw.map((r) => ({
+      ...r,
+      courses: JSON.parse(String(r.courses_json || '[]')),
+      batchIds: JSON.parse(String(r.batch_ids_json || '[]')),
+    }));
+    return c.json({
+      studentOtps,
+      pendingLiveRegistrations,
+      pendingLiveRegistrationsCount: pendingLiveRegistrations.length,
+    });
   });
 
   app.get('/api/manage/dashboard', async (c) => {
@@ -171,6 +193,15 @@ export function registerManageRoutes(
 
     const totalStudents =
       (await db.prepare(`SELECT COUNT(*) as cnt FROM students WHERE status = 'Active'`).first<{ cnt: number }>())?.cnt ?? 0;
+    const liveRegSettings = await db
+      .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .first<{ live_registration_enabled?: number | null; live_registration_expires_at?: string | null }>();
+    const pendingLiveRegCount =
+      (
+        await db
+          .prepare(`SELECT COUNT(*) as cnt FROM live_registrations WHERE status = 'pending'`)
+          .first<{ cnt: number }>()
+      )?.cnt ?? 0;
 
     return c.json({
       today,
@@ -184,6 +215,11 @@ export function registerManageRoutes(
         dueFeesTotal: dueFeesRow?.total ?? 0,
         dueFeesCount: dueFeesRow?.cnt ?? 0,
         absentTodayCount: absentToday.length,
+        pendingLiveRegistrationsCount: pendingLiveRegCount,
+      },
+      liveRegistration: {
+        ...getLiveRegistrationState(liveRegSettings),
+        pendingCount: pendingLiveRegCount,
       },
       todayClasses,
       absentToday,
@@ -191,6 +227,150 @@ export function registerManageRoutes(
       newEnquiries: newEnquiries.map((e) => ({ ...e, courses: JSON.parse(String(e.courses_json)) })),
       draftTests,
     });
+  });
+
+  // 30-Day Live Student Self-Registration Queue & Toggle
+  app.get('/api/manage/live-registrations', async (c) => {
+    const db = c.env.DB;
+    const settings = await db
+      .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .first<{ live_registration_enabled?: number | null; live_registration_expires_at?: string | null }>();
+    const rows = (
+      await db
+        .prepare(`SELECT * FROM live_registrations ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC`)
+        .all<Record<string, unknown>>()
+    ).results;
+    const batches = (
+      await db
+        .prepare(`SELECT id, code, name, start_time, end_time, monthly_fee, courses_json FROM batches WHERE status = 'Active' ORDER BY start_time ASC`)
+        .all<Record<string, unknown>>()
+    ).results;
+    const mapped: Array<Record<string, unknown> & { status: string; batchIds: string[]; courses: string[] }> = rows.map(
+      (r) => ({
+        ...r,
+        status: String(r.status || 'pending'),
+        batchIds: JSON.parse(String(r.batch_ids_json || '[]')) as string[],
+        courses: JSON.parse(String(r.courses_json || '[]')) as string[],
+      })
+    );
+    return c.json({
+      liveRegistration: getLiveRegistrationState(settings),
+      pending: mapped.filter((r) => r.status === 'pending'),
+      approved: mapped.filter((r) => r.status === 'approved'),
+      batches: batches.map((b) => ({ ...b, courses: JSON.parse(String(b.courses_json || '[]')) })),
+    });
+  });
+
+  app.post('/api/manage/live-registrations/toggle', async (c) => {
+    const db = c.env.DB;
+    const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean; resetWindow30Days?: boolean };
+    const enabled = Boolean(body.enabled);
+    const resetWindow30Days = Boolean(body.resetWindow30Days);
+    const current = await db
+      .prepare(`SELECT live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .first<{ live_registration_expires_at?: string | null }>();
+    let nextExpiresAt = current?.live_registration_expires_at || null;
+    if (enabled) {
+      const currentExpMs = nextExpiresAt ? new Date(nextExpiresAt).getTime() : 0;
+      if (resetWindow30Days || !nextExpiresAt || Number.isNaN(currentExpMs) || currentExpMs <= Date.now()) {
+        nextExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      }
+    }
+    await db
+      .prepare(`UPDATE institute_settings SET live_registration_enabled = ?, live_registration_expires_at = ? WHERE id = 1`)
+      .bind(enabled ? 1 : 0, nextExpiresAt)
+      .run();
+    const updated = await db
+      .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .first<{ live_registration_enabled?: number | null; live_registration_expires_at?: string | null }>();
+    return c.json({ ok: true, liveRegistration: getLiveRegistrationState(updated) });
+  });
+
+  app.post('/api/manage/live-registrations/:id/approve', async (c) => {
+    const db = c.env.DB;
+    const regId = c.req.param('id');
+    const reg = await db.prepare(`SELECT * FROM live_registrations WHERE id = ?`).bind(regId).first<Record<string, unknown>>();
+    if (!reg) return c.json({ error: 'Live registration entry not found.' }, 404);
+    if (reg.status === 'approved') return c.json({ error: 'This student registration has already been approved.' }, 409);
+
+    const mobile = normalizeLoginId(String(reg.phone || ''));
+    if (!/^\d{10}$/.test(mobile)) {
+      return c.json({ error: 'Registration does not have a valid 10-digit mobile number.' }, 400);
+    }
+    const dupUser = await db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).bind(mobile).first();
+    if (dupUser) return c.json({ error: `Mobile Login ID "${mobile}" already exists in Students/Users.` }, 409);
+
+    const body = (await c.req.json().catch(() => ({}))) as { batchIds?: unknown[]; generateInvoice?: boolean };
+    const requestedBatchIds = Array.isArray(body.batchIds)
+      ? body.batchIds.map(String)
+      : (JSON.parse(String(reg.batch_ids_json || '[]')) as string[]);
+    const validBatchIds: string[] = [];
+    for (const bid of requestedBatchIds) {
+      if (await db.prepare(`SELECT id FROM batches WHERE id = ?`).bind(bid).first()) {
+        validBatchIds.push(bid);
+      }
+    }
+
+    const studentId = uid('stu');
+    const rollNo = await nextRollNo(db);
+    const today = todayISO();
+    const defaultTempPassword = mobile.slice(-4);
+    const cleanEmail = String(reg.email || '').trim().toLowerCase();
+
+    await db
+      .prepare(
+        `INSERT INTO students (id, roll_no, name, phone, email, join_date, status, parent_name, parent_phone, parent_email)
+         VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, '')`
+      )
+      .bind(
+        studentId,
+        rollNo,
+        String(reg.name).trim(),
+        mobile,
+        cleanEmail,
+        today,
+        String(reg.parent_name || '').trim(),
+        String(reg.parent_phone || '').trim()
+      )
+      .run();
+
+    const generateInvoice = Boolean(body.generateInvoice);
+    for (const bid of validBatchIds) {
+      await db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).bind(studentId, bid).run();
+      if (generateInvoice) {
+        const b = await db.prepare(`SELECT id, name, monthly_fee FROM batches WHERE id = ?`).bind(bid).first<{ id: string; name: string; monthly_fee: number }>();
+        if (b) {
+          const month = currentMonthISO();
+          await db
+            .prepare(`INSERT INTO fee_invoices (id, student_id, batch_id, title, month, amount, due_date, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'due')`)
+            .bind(uid('inv'), studentId, b.id, `Tuition Fee - ${b.name}`, month, b.monthly_fee, `${month}-20`)
+            .run();
+        }
+      }
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
+         VALUES (?, ?, ?, ?, 1, 'student', ?, ?, ?)`
+      )
+      .bind(uid('u'), mobile, cleanEmail, hashPassword(defaultTempPassword), String(reg.name).trim(), mobile, studentId)
+      .run();
+
+    await db
+      .prepare(`UPDATE live_registrations SET status = 'approved', approved_student_id = ?, reviewed_at = ? WHERE id = ?`)
+      .bind(studentId, new Date().toISOString(), regId)
+      .run();
+
+    return c.json({ ok: true, studentId, rollNo, loginId: mobile, tempPassword: defaultTempPassword });
+  });
+
+  app.delete('/api/manage/live-registrations/:id', async (c) => {
+    const regId = c.req.param('id');
+    const existing = await c.env.DB.prepare(`SELECT id FROM live_registrations WHERE id = ?`).bind(regId).first();
+    if (!existing) return c.json({ error: 'Live registration entry not found.' }, 404);
+    await c.env.DB.prepare(`DELETE FROM live_registrations WHERE id = ?`).bind(regId).run();
+    return c.json({ ok: true });
   });
 
   // Attendance & Live QR
@@ -1339,6 +1519,22 @@ export function registerManageRoutes(
     if (!Number.isFinite(geofenceRadiusM) || geofenceRadiusM <= 0) {
       return c.json({ error: 'geofence_radius_m must be a positive number.' }, 400);
     }
+    const brandColor = String(body.brand_color ?? current.brand_color ?? '#1E3A5F').trim();
+    if (!/^#[0-9a-fA-F]{6}$/.test(brandColor)) {
+      return c.json({ error: 'brand_color must be a valid 6-digit hex color.' }, 400);
+    }
+    let logoDataUrl: string | null = current.logo_data_url ? String(current.logo_data_url) : null;
+    if (body.logo_data_url !== undefined) {
+      if (!body.logo_data_url) {
+        logoDataUrl = null;
+      } else {
+        const rawLogo = String(body.logo_data_url).trim();
+        if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(rawLogo) || rawLogo.length > 1_500_000) {
+          return c.json({ error: 'Logo must be a PNG, JPEG, or WebP image under 1.5 MB.' }, 400);
+        }
+        logoDataUrl = rawLogo;
+      }
+    }
 
     await db
       .prepare(
@@ -1356,8 +1552,8 @@ export function registerManageRoutes(
         String(body.website ?? current.website ?? ''),
         String(body.hours ?? current.hours ?? ''),
         String(body.upi_id ?? current.upi_id ?? ''),
-        String(body.brand_color ?? current.brand_color ?? '#1E3A5F'),
-        body.logo_data_url !== undefined ? (body.logo_data_url ? String(body.logo_data_url) : null) : current.logo_data_url ? String(current.logo_data_url) : null,
+        brandColor,
+        logoDataUrl,
         campusLat,
         campusLng,
         Math.round(geofenceRadiusM),
@@ -1378,6 +1574,33 @@ export function registerManageRoutes(
         resend_api_key_masked: effectiveKey ? `${effectiveKey.slice(0, 6)}...${effectiveKey.slice(-4)}` : '',
       },
     });
+  });
+
+  app.post('/api/manage/change-password', async (c) => {
+    const user = c.get('user')!;
+    const body = (await c.req.json().catch(() => ({}))) as { currentPassword?: string; newPassword?: string };
+    const currentPassword = String(body.currentPassword ?? '');
+    const newPassword = String(body.newPassword ?? '');
+    if (!currentPassword || newPassword.length < 6) {
+      return c.json({ error: 'Current password and a new password (min 6 chars) are required.' }, 400);
+    }
+    const userRow = await c.env.DB.prepare(`SELECT id, password_hash FROM users WHERE id = ?`)
+      .bind(user.id)
+      .first<{ id: string; password_hash: string }>();
+    if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+      return c.json({ error: 'Current password is incorrect.' }, 401);
+    }
+    await c.env.DB.prepare(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`)
+      .bind(hashPassword(newPassword), user.id)
+      .run();
+    const authHeader = c.req.header('Authorization') || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const cookies = parseCookies(c.req.header('Cookie') || undefined);
+    const currentToken = bearer || cookies.laasya_session || '';
+    if (currentToken) {
+      await c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ? AND token != ?`).bind(user.id, currentToken).run();
+    }
+    return c.json({ ok: true, message: 'Admin password updated successfully.' });
   });
 
   app.post('/api/manage/settings/test-email', async (c) => {

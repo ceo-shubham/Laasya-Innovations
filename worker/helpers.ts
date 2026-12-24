@@ -9,6 +9,7 @@ export interface Env {
   B2_APPLICATION_KEY?: string;
   B2_BUCKET_NAME?: string;
   B2_BUCKET_ID?: string;
+  ALLOW_DEMO_SWITCH?: string;
 }
 
 export interface SessionUser {
@@ -73,6 +74,73 @@ export function generateSessionCode(): string {
 export function generateReceiptNo(): string {
   const year = new Date().getUTCFullYear();
   return `RCPT-${year}-${100000 + randomInt(900000)}`;
+}
+
+export function generateUtrCode(): string {
+  return `UTR${Date.now().toString().slice(-9)}${100 + randomInt(900)}`;
+}
+
+export function isDemoModeEnabled(env: Env): boolean {
+  return env.ALLOW_DEMO_SWITCH === 'true';
+}
+
+export function getLiveRegistrationState(settings?: {
+  live_registration_enabled?: number | null;
+  live_registration_expires_at?: string | null;
+} | null) {
+  const enabled = Boolean(settings?.live_registration_enabled ?? 1);
+  const expiresAt = settings?.live_registration_expires_at || null;
+  const nowMs = Date.now();
+  const expiresMs = expiresAt ? new Date(expiresAt).getTime() : null;
+  const notExpired = expiresMs === null || (!Number.isNaN(expiresMs) && expiresMs > nowMs);
+  const isOpen = enabled && notExpired;
+  const daysRemaining =
+    isOpen && expiresMs !== null
+      ? Math.max(0, Math.ceil((expiresMs - nowMs) / (24 * 60 * 60 * 1000)))
+      : 0;
+  return { enabled, isOpen, expiresAt, daysRemaining };
+}
+
+export function getClientIp(req: Request): string {
+  const cfIp = req.headers.get('cf-connecting-ip');
+  if (cfIp && cfIp.trim()) return cfIp.trim();
+  const xff = req.headers.get('x-forwarded-for');
+  if (xff && xff.trim()) return xff.split(',')[0].trim();
+  return 'unknown';
+}
+
+export async function checkRateLimit(
+  db: D1Database,
+  key: string,
+  limit: number,
+  windowMs: number
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const now = Date.now();
+  const row = await db
+    .prepare(`SELECT count, reset_at FROM rate_limits WHERE key = ?`)
+    .bind(key)
+    .first<{ count: number; reset_at: string }>();
+  if (!row || new Date(row.reset_at).getTime() <= now) {
+    const resetAt = new Date(now + windowMs).toISOString();
+    await db
+      .prepare(
+        `INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?)
+         ON CONFLICT(key) DO UPDATE SET count = 1, reset_at = excluded.reset_at`
+      )
+      .bind(key, resetAt)
+      .run();
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (row.count >= limit) {
+    const retryAfterSec = Math.max(1, Math.ceil((new Date(row.reset_at).getTime() - now) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
+  await db.prepare(`UPDATE rate_limits SET count = count + 1 WHERE key = ?`).bind(key).run();
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export async function resetRateLimit(db: D1Database, key: string): Promise<void> {
+  await db.prepare(`DELETE FROM rate_limits WHERE key = ?`).bind(key).run();
 }
 
 export function safeParseJsonArray(raw: unknown): string[] {
@@ -157,8 +225,9 @@ export async function createSession(db: D1Database, userId: string): Promise<str
   return token;
 }
 
-export function sessionCookieHeader(token: string, maxAge = 7 * 24 * 60 * 60): string {
-  return `laasya_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+export function sessionCookieHeader(token: string, maxAge = 7 * 24 * 60 * 60, isHttps = true): string {
+  const securePart = isHttps ? '; Secure' : '';
+  return `laasya_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${securePart}; Max-Age=${maxAge}`;
 }
 
 export async function sendResendEmail(

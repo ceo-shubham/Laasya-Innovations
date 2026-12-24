@@ -13,14 +13,20 @@ import {
 import {
   buildStudentProgressReport,
   buildStudentTestRows,
+  checkRateLimit,
   createAlert,
   createSession,
   escapeHtml,
   generateOtpCode,
+  generateUtrCode,
   getB2Config,
+  getClientIp,
+  getLiveRegistrationState,
   getSessionUser,
+  isDemoModeEnabled,
   parseCookies,
   recordWhatsApp,
+  resetRateLimit,
   safeEqualString,
   sendResendEmail,
   sessionCookieHeader,
@@ -74,7 +80,18 @@ const app = new Hono<{ Bindings: Env; Variables: { user: SessionUser | null } }>
 app.get('/favicon.ico', (c) => c.body(null, 204));
 app.get('/api/health', (c) => c.json({ ok: true, runtime: 'cloudflare-workers' }));
 
-// Ensure D1 seed + attach session user on all /api/* routes
+// Security headers + ensure D1 seed + attach session user on all /api/* routes
+app.use('*', async (c, next) => {
+  await next();
+  c.res.headers.set('X-Content-Type-Options', 'nosniff');
+  c.res.headers.set('X-Frame-Options', 'DENY');
+  c.res.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  c.res.headers.set('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+  if (c.req.path.startsWith('/api/')) {
+    c.res.headers.set('Cache-Control', 'no-store');
+  }
+});
+
 app.use('/api/*', async (c, next) => {
   await ensureSeeded(c.env.DB);
   const user = await getSessionUser(c.env.DB, c.req.raw);
@@ -88,10 +105,11 @@ app.get('/api/public/institute', async (c) => {
   const settings = await db
     .prepare(
       `SELECT name, tagline, address, phone, website, hours, brand_color, logo_data_url,
-              whatsapp_connected, active_plan, billing_cycle, upi_id
+              whatsapp_connected, active_plan, billing_cycle, upi_id,
+              live_registration_enabled, live_registration_expires_at
        FROM institute_settings WHERE id = 1`
     )
-    .first();
+    .first<Record<string, unknown>>();
   const batches = (
     await db
       .prepare(
@@ -105,12 +123,21 @@ app.get('/api/public/institute', async (c) => {
 
   return c.json({
     institute: settings,
+    demoMode: isDemoModeEnabled(c.env),
+    liveRegistration: getLiveRegistrationState(
+      settings as { live_registration_enabled?: number | null; live_registration_expires_at?: string | null }
+    ),
     courses: COURSES,
     batches: batches.map((b) => ({ ...b, courses: JSON.parse(String(b.courses_json)) })),
   });
 });
 
 app.post('/api/public/enquire', async (c) => {
+  const rl = await checkRateLimit(c.env.DB, `enquire:${getClientIp(c.req.raw)}`, 20, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    c.header('Retry-After', String(rl.retryAfterSec));
+    return c.json({ error: 'Too many enquiry submissions. Please try again shortly.' }, 429);
+  }
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   if (!body.name || !body.phone || !Array.isArray(body.courses) || body.courses.length === 0) {
     return c.json({ error: 'Name, phone number, and at least one course are required.' }, 400);
@@ -123,19 +150,109 @@ app.post('/api/public/enquire', async (c) => {
   )
     .bind(
       id,
-      String(body.name).trim(),
-      String(body.phone).trim(),
-      String(body.email || '').trim(),
-      JSON.stringify(body.courses),
-      String(body.preferredTiming || 'Flexible (9:00 AM - 7:00 PM)'),
-      String(body.source || 'Instagram Bio'),
+      String(body.name).trim().slice(0, 120),
+      String(body.phone).trim().slice(0, 30),
+      String(body.email || '').trim().slice(0, 120),
+      JSON.stringify(body.courses.slice(0, 12)),
+      String(body.preferredTiming || 'Flexible (9:00 AM - 7:00 PM)').slice(0, 80),
+      String(body.source || 'Instagram Bio').slice(0, 60),
       status,
-      body.demoDate ? String(body.demoDate) : null,
-      String(body.notes || '').trim(),
+      body.demoDate ? String(body.demoDate).slice(0, 20) : null,
+      String(body.notes || '').trim().slice(0, 500),
       new Date().toISOString()
     )
     .run();
   return c.json({ id, status, message: 'Enquiry submitted successfully. Laasya Innovations will contact you shortly.' }, 201);
+});
+
+app.post('/api/public/live-register', async (c) => {
+  const db = c.env.DB;
+  const rl = await checkRateLimit(db, `live_reg:${getClientIp(c.req.raw)}`, 120, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    c.header('Retry-After', String(rl.retryAfterSec));
+    return c.json({ error: 'Too many registrations from this network. Please wait a few minutes.' }, 429);
+  }
+  const settings = await db
+    .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
+    .first<{ live_registration_enabled?: number | null; live_registration_expires_at?: string | null }>();
+  if (!getLiveRegistrationState(settings).isOpen) {
+    return c.json({ error: 'Live Registration is currently closed. Please contact Laasya Innovations Admin.' }, 403);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const cleanName = String(body.name || '').trim().slice(0, 120);
+  const mobile = normalizeLoginId(String(body.phone || ''));
+  const cleanEmail = String(body.email || '').trim().toLowerCase().slice(0, 120);
+  const parentName = String(body.parentName || '').trim().slice(0, 120);
+  const parentPhone = normalizeLoginId(String(body.parentPhone || ''));
+  const address = String(body.address || '').trim().slice(0, 250);
+  const qualificationOrSchool = String(body.qualificationOrSchool || '').trim().slice(0, 150);
+  const notes = String(body.notes || '').trim().slice(0, 500);
+
+  if (cleanName.length < 2 || !/^\d{10}$/.test(mobile)) {
+    return c.json({ error: 'Full name and a valid 10-digit student mobile number are required.' }, 400);
+  }
+  if (parentName.length < 2 || !/^\d{10}$/.test(parentPhone)) {
+    return c.json({ error: 'Guardian/parent name and valid 10-digit mobile number are required.' }, 400);
+  }
+  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return c.json({ error: 'Please enter a valid email address or leave it blank.' }, 400);
+  }
+
+  const rawBatchIds = Array.isArray(body.batchIds) ? body.batchIds.map(String) : [];
+  const activeBatches = (await db.prepare(`SELECT id FROM batches WHERE status = 'Active'`).all<{ id: string }>()).results;
+  const validBatchSet = new Set(activeBatches.map((b) => b.id));
+  const batchIds = rawBatchIds.filter((bid) => validBatchSet.has(bid));
+  const courses = Array.isArray(body.courses) ? body.courses.map((x) => String(x).trim()).filter(Boolean).slice(0, 10) : [];
+  if (batchIds.length === 0 && courses.length === 0) {
+    return c.json({ error: 'Please select at least one batch or course.' }, 400);
+  }
+
+  const existingUser = await db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).bind(mobile).first();
+  if (existingUser) {
+    return c.json({ error: `Mobile number ${mobile} already has an account. Please sign in or use Forgot Password.` }, 409);
+  }
+  const pendingDup = await db
+    .prepare(`SELECT id FROM live_registrations WHERE phone = ? AND status = 'pending'`)
+    .bind(mobile)
+    .first();
+  if (pendingDup) {
+    return c.json({ error: `Registration for ${mobile} is already submitted and awaiting Admin verification.` }, 409);
+  }
+
+  const id = uid('lreg');
+  await db
+    .prepare(
+      `INSERT INTO live_registrations (
+         id, name, phone, email, parent_name, parent_phone, batch_ids_json, courses_json,
+         address, qualification_or_school, notes, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+    )
+    .bind(
+      id,
+      cleanName,
+      mobile,
+      cleanEmail,
+      parentName,
+      parentPhone,
+      JSON.stringify(batchIds),
+      JSON.stringify(courses),
+      address,
+      qualificationOrSchool,
+      notes,
+      new Date().toISOString()
+    )
+    .run();
+
+  return c.json(
+    {
+      id,
+      loginId: mobile,
+      message:
+        'Registration submitted! Once Admin verifies and approves your profile, sign in with your mobile number and the last 4 digits of your mobile as temporary password.',
+    },
+    201
+  );
 });
 
 app.get('/api/manifest.webmanifest', async (c) => {
@@ -180,12 +297,21 @@ app.post('/api/auth/login', async (c) => {
   const password = String(body.password ?? '');
   if (!rawId || !password) return c.json({ error: 'Login ID and password are required.' }, 400);
 
+  const rlKey = `login:${getClientIp(c.req.raw)}:${normalizeLoginId(rawId).toLowerCase()}`;
+  const rl = await checkRateLimit(c.env.DB, rlKey, 12, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    c.header('Retry-After', String(rl.retryAfterSec));
+    return c.json({ error: 'Too many login attempts. Please wait 15 minutes or use Forgot Password.' }, 429);
+  }
+
   const user = await findUserByIdentifier(c.env.DB, rawId);
   if (!user || !verifyPassword(password, user.password_hash)) {
     return c.json({ error: 'Invalid Login ID or password.' }, 401);
   }
+  await resetRateLimit(c.env.DB, rlKey);
   const token = await createSession(c.env.DB, user.id);
-  c.header('Set-Cookie', sessionCookieHeader(token));
+  const isHttps = c.req.url.startsWith('https://');
+  c.header('Set-Cookie', sessionCookieHeader(token, 7 * 24 * 60 * 60, isHttps));
   return c.json({ token, user: formatUserResponse(user) });
 });
 
@@ -194,10 +320,17 @@ app.post('/api/auth/set-new-password', async (c) => {
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   const body = (await c.req.json().catch(() => ({}))) as { newPassword?: string };
   const newPassword = String(body.newPassword ?? '');
-  if (newPassword.length < 4) return c.json({ error: 'New password must be at least 4 characters long.' }, 400);
+  if (newPassword.length < 6) return c.json({ error: 'New password must be at least 6 characters long.' }, 400);
   await c.env.DB.prepare(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`)
     .bind(hashPassword(newPassword), user.id)
     .run();
+  const authHeader = c.req.header('Authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const cookies = parseCookies(c.req.header('Cookie') || undefined);
+  const currentToken = bearer || cookies.laasya_session || '';
+  if (currentToken) {
+    await c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ? AND token != ?`).bind(user.id, currentToken).run();
+  }
   return c.json({ ok: true, mustChangePassword: false });
 });
 
@@ -206,6 +339,17 @@ app.post('/api/auth/forgot-password', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { identifier?: string };
   const rawId = String(body.identifier ?? '').trim();
   if (!rawId) return c.json({ error: 'Enter your Login ID (mobile number or Admin).' }, 400);
+
+  const rl = await checkRateLimit(
+    db,
+    `forgot:${getClientIp(c.req.raw)}:${normalizeLoginId(rawId).toLowerCase()}`,
+    5,
+    15 * 60 * 1000
+  );
+  if (!rl.allowed) {
+    c.header('Retry-After', String(rl.retryAfterSec));
+    return c.json({ error: 'Too many OTP requests. Please wait 15 minutes before trying again.' }, 429);
+  }
 
   const user = await findUserByIdentifier(db, rawId);
   if (!user) return c.json({ error: 'No account found with that Login ID or mobile number.' }, 404);
@@ -302,26 +446,42 @@ app.post('/api/auth/reset-with-otp', async (c) => {
   const rawId = String(body.identifier ?? '').trim();
   const otp = String(body.otp ?? '').trim();
   const newPassword = String(body.newPassword ?? '');
-  if (!rawId || !otp || newPassword.length < 4) {
-    return c.json({ error: 'Login ID, 6-digit OTP, and a new password (min 4 chars) are required.' }, 400);
+  if (!rawId || !otp || newPassword.length < 6) {
+    return c.json({ error: 'Login ID, 6-digit OTP, and a new password (min 6 chars) are required.' }, 400);
   }
   const user = await findUserByIdentifier(db, rawId);
   if (!user) return c.json({ error: 'Account not found.' }, 404);
 
   const row = await db
-    .prepare(`SELECT id, otp_code, expires_at FROM password_reset_otps WHERE user_id = ? AND used = 0 ORDER BY created_at DESC LIMIT 1`)
+    .prepare(`SELECT id, otp_code, attempts, expires_at FROM password_reset_otps WHERE user_id = ? AND used = 0 ORDER BY created_at DESC LIMIT 1`)
     .bind(user.id)
-    .first<{ id: string; otp_code: string; expires_at: string }>();
+    .first<{ id: string; otp_code: string; attempts: number; expires_at: string }>();
 
-  if (!row || !safeEqualString(row.otp_code, otp)) return c.json({ error: 'Invalid OTP code.' }, 400);
-  if (new Date(row.expires_at).getTime() < Date.now()) return c.json({ error: 'OTP has expired. Please request a new one.' }, 400);
+  if (!row) return c.json({ error: 'No active OTP found. Please request a new OTP.' }, 400);
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    await db.prepare(`UPDATE password_reset_otps SET used = 1 WHERE id = ?`).bind(row.id).run();
+    return c.json({ error: 'OTP has expired. Please request a new one.' }, 400);
+  }
+  if (!safeEqualString(row.otp_code, otp)) {
+    const nextAttempts = (row.attempts || 0) + 1;
+    if (nextAttempts >= 5) {
+      await db.prepare(`UPDATE password_reset_otps SET attempts = ?, used = 1 WHERE id = ?`).bind(nextAttempts, row.id).run();
+      return c.json({ error: 'Too many invalid OTP attempts. Please request a new OTP.' }, 429);
+    }
+    await db.prepare(`UPDATE password_reset_otps SET attempts = ? WHERE id = ?`).bind(nextAttempts, row.id).run();
+    return c.json({ error: 'Invalid OTP code.' }, 400);
+  }
 
   await db.prepare(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`).bind(hashPassword(newPassword), user.id).run();
   await db.prepare(`UPDATE password_reset_otps SET used = 1 WHERE id = ?`).bind(row.id).run();
+  await db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(user.id).run();
   return c.json({ ok: true, message: 'Password updated. You can now sign in with your new password.' });
 });
 
 app.post('/api/auth/demo-switch', async (c) => {
+  if (!isDemoModeEnabled(c.env)) {
+    return c.json({ error: 'Quick role switching is disabled in production.' }, 403);
+  }
   const body = (await c.req.json().catch(() => ({}))) as { accountKey?: string };
   const map: Record<string, string> = {
     owner: 'Admin',
@@ -334,7 +494,8 @@ app.post('/api/auth/demo-switch', async (c) => {
   const user = await findUserByIdentifier(c.env.DB, loginId);
   if (!user) return c.json({ error: 'User not found.' }, 404);
   const token = await createSession(c.env.DB, user.id);
-  c.header('Set-Cookie', sessionCookieHeader(token));
+  const isHttps = c.req.url.startsWith('https://');
+  c.header('Set-Cookie', sessionCookieHeader(token, 7 * 24 * 60 * 60, isHttps));
   return c.json({ token, user: formatUserResponse(user) });
 });
 
@@ -391,6 +552,9 @@ app.use('/api/student/*', async (c, next) => {
   const user = c.get('user');
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   if (user.role !== 'student') return c.json({ error: 'Access denied: student role required' }, 403);
+  if (user.mustChangePassword) {
+    return c.json({ error: 'Password change required before accessing portal.', mustChangePassword: true }, 403);
+  }
   await next();
 });
 
@@ -543,14 +707,31 @@ app.post('/api/student/scan', async (c) => {
   const campusLng = Number(session.campus_lng);
   const radiusM = Number(session.radius_m);
 
-  let scanLat = typeof body.lat === 'number' ? body.lat : campusLat;
-  let scanLng = typeof body.lng === 'number' ? body.lng : campusLng;
+  let scanLat: number;
+  let scanLng: number;
   if (body.mode === 'outside_campus') {
     scanLat = campusLat + 0.0145;
     scanLng = campusLng + 0.0082;
   } else if (body.mode === 'inside_campus') {
+    if (!isDemoModeEnabled(c.env)) {
+      return c.json({ error: 'Simulated campus scan is disabled in production. Use device GPS.' }, 403);
+    }
     scanLat = campusLat + 0.00012;
     scanLng = campusLng + 0.0001;
+  } else if (
+    typeof body.lat === 'number' &&
+    typeof body.lng === 'number' &&
+    Number.isFinite(body.lat) &&
+    Number.isFinite(body.lng) &&
+    body.lat >= -90 &&
+    body.lat <= 90 &&
+    body.lng >= -180 &&
+    body.lng <= 180
+  ) {
+    scanLat = body.lat;
+    scanLng = body.lng;
+  } else {
+    return c.json({ error: 'Valid GPS coordinates (lat, lng) are required to scan campus QR.' }, 400);
   }
 
   const distanceM = haversineMeters(scanLat, scanLng, campusLat, campusLng);
@@ -612,6 +793,9 @@ app.use('/api/parent/*', async (c, next) => {
   const user = c.get('user');
   if (!user) return c.json({ error: 'Authentication required' }, 401);
   if (user.role !== 'parent') return c.json({ error: 'Access denied: parent role required' }, 403);
+  if (user.mustChangePassword) {
+    return c.json({ error: 'Password change required before accessing portal.', mustChangePassword: true }, 403);
+  }
   await next();
 });
 
@@ -709,7 +893,7 @@ app.post('/api/parent/fees/:invoiceId/pay-upi', async (c) => {
   }
 
   const body = (await c.req.json().catch(() => ({}))) as { utr?: string };
-  const utr = String(body.utr || '').trim() || `UTR${Date.now().toString().slice(-9)}${Math.floor(100 + Math.random() * 899)}`;
+  const utr = String(body.utr || '').trim() || generateUtrCode();
   const now = new Date().toISOString();
 
   await db.prepare(`UPDATE fee_invoices SET status = 'pending_verification', payment_method = 'UPI', utr = ?, paid_at = ?, rejection_reason = NULL WHERE id = ?`).bind(utr, now, inv.id).run();

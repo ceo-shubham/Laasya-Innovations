@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import QRCode from 'qrcode';
-import { currentMonthISO, hashPassword, normalizeLoginId, todayISO } from '../db.js';
+import { currentMonthISO, hashPassword, normalizeLoginId, todayISO, verifyPassword } from '../db.js';
 import {
   buildStudentProgressReport,
   computeGrade,
@@ -9,6 +9,7 @@ import {
   escapeHtml,
   generateReceiptNo,
   generateSessionCode,
+  getLiveRegistrationState,
   recordWhatsApp,
   requireRole,
   sendResendEmail,
@@ -35,8 +36,18 @@ function nextRollNo(db: DatabaseSync): string {
 export function createManageRouter(db: DatabaseSync): Router {
   const router = Router();
   router.use(requireRole(['owner']));
+  router.use((req: AuthedRequest, res, next) => {
+    if (req.user?.mustChangePassword) {
+      res.status(403).json({
+        error: 'Password change required before accessing admin portal.',
+        mustChangePassword: true,
+      });
+      return;
+    }
+    next();
+  });
 
-  // Admin/Teacher Notifications (Student Forgot Password OTPs)
+  // Admin Notifications (Student Forgot Password OTPs + Pending Live Registrations)
   router.get('/notifications', (_req, res) => {
     const nowIso = new Date().toISOString();
     const studentOtps = db
@@ -49,7 +60,26 @@ export function createManageRouter(db: DatabaseSync): Router {
       )
       .all(nowIso);
 
-    res.json({ studentOtps });
+    const pendingLiveRegistrations = db
+      .prepare(
+        `SELECT id, name, phone, email, parent_name as parentName, parent_phone as parentPhone,
+                courses_json, batch_ids_json, created_at as createdAt
+         FROM live_registrations
+         WHERE status = 'pending'
+         ORDER BY created_at DESC`
+      )
+      .all()
+      .map((r: Record<string, unknown>) => ({
+        ...r,
+        courses: JSON.parse(String(r.courses_json || '[]')),
+        batchIds: JSON.parse(String(r.batch_ids_json || '[]')),
+      }));
+
+    res.json({
+      studentOtps,
+      pendingLiveRegistrations,
+      pendingLiveRegistrationsCount: pendingLiveRegistrations.length,
+    });
   });
 
   // 1. Dashboard Overview
@@ -148,6 +178,12 @@ export function createManageRouter(db: DatabaseSync): Router {
       .all();
 
     const totalStudents = (db.prepare(`SELECT COUNT(*) as cnt FROM students WHERE status = 'Active'`).get() as { cnt: number }).cnt;
+    const liveRegSettings = db
+      .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .get() as { live_registration_enabled?: number | null; live_registration_expires_at?: string | null } | undefined;
+    const pendingLiveRegCount = (
+      db.prepare(`SELECT COUNT(*) as cnt FROM live_registrations WHERE status = 'pending'`).get() as { cnt: number }
+    ).cnt;
 
     res.json({
       today,
@@ -161,6 +197,11 @@ export function createManageRouter(db: DatabaseSync): Router {
         dueFeesTotal: dueFeesRow.total,
         dueFeesCount: dueFeesRow.cnt,
         absentTodayCount: absentToday.length,
+        pendingLiveRegistrationsCount: pendingLiveRegCount,
+      },
+      liveRegistration: {
+        ...getLiveRegistrationState(liveRegSettings),
+        pendingCount: pendingLiveRegCount,
       },
       todayClasses,
       absentToday,
@@ -168,6 +209,166 @@ export function createManageRouter(db: DatabaseSync): Router {
       newEnquiries: newEnquiries.map((e) => ({ ...e, courses: JSON.parse(e.courses_json as string) })),
       draftTests,
     });
+  });
+
+  // 1b. 30-Day Live Student Self-Registration Queue & Toggle
+  router.get('/live-registrations', (_req, res) => {
+    const settings = db
+      .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .get() as { live_registration_enabled?: number | null; live_registration_expires_at?: string | null } | undefined;
+    const rows = db
+      .prepare(`SELECT * FROM live_registrations ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC`)
+      .all() as Array<Record<string, unknown>>;
+    const batches = db
+      .prepare(`SELECT id, code, name, start_time, end_time, monthly_fee, courses_json FROM batches WHERE status = 'Active' ORDER BY start_time ASC`)
+      .all() as Array<Record<string, unknown>>;
+
+    const mapped: Array<Record<string, unknown> & { status: string; batchIds: string[]; courses: string[] }> = rows.map(
+      (r) => ({
+        ...r,
+        status: String(r.status || 'pending'),
+        batchIds: JSON.parse(String(r.batch_ids_json || '[]')) as string[],
+        courses: JSON.parse(String(r.courses_json || '[]')) as string[],
+      })
+    );
+
+    res.json({
+      liveRegistration: getLiveRegistrationState(settings),
+      pending: mapped.filter((r) => r.status === 'pending'),
+      approved: mapped.filter((r) => r.status === 'approved'),
+      batches: batches.map((b) => ({ ...b, courses: JSON.parse(String(b.courses_json || '[]')) })),
+    });
+  });
+
+  router.post('/live-registrations/toggle', (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    const resetWindow30Days = Boolean(req.body?.resetWindow30Days);
+    const current = db
+      .prepare(`SELECT live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .get() as { live_registration_expires_at?: string | null } | undefined;
+
+    let nextExpiresAt = current?.live_registration_expires_at || null;
+    if (enabled) {
+      const currentExpMs = nextExpiresAt ? new Date(nextExpiresAt).getTime() : 0;
+      if (resetWindow30Days || !nextExpiresAt || Number.isNaN(currentExpMs) || currentExpMs <= Date.now()) {
+        nextExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      }
+    }
+
+    db.prepare(
+      `UPDATE institute_settings SET live_registration_enabled = ?, live_registration_expires_at = ? WHERE id = 1`
+    ).run(enabled ? 1 : 0, nextExpiresAt);
+
+    const updated = db
+      .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .get() as { live_registration_enabled?: number | null; live_registration_expires_at?: string | null };
+    res.json({ ok: true, liveRegistration: getLiveRegistrationState(updated) });
+  });
+
+  router.post('/live-registrations/:id/approve', (req, res) => {
+    const regId = String(req.params.id);
+    const reg = db
+      .prepare(`SELECT * FROM live_registrations WHERE id = ?`)
+      .get(regId) as Record<string, unknown> | undefined;
+    if (!reg) {
+      res.status(404).json({ error: 'Live registration entry not found.' });
+      return;
+    }
+    if (reg.status === 'approved') {
+      res.status(409).json({ error: 'This student registration has already been approved.' });
+      return;
+    }
+
+    const mobile = normalizeLoginId(String(reg.phone || ''));
+    if (!/^\d{10}$/.test(mobile)) {
+      res.status(400).json({ error: 'Registration does not have a valid 10-digit mobile number.' });
+      return;
+    }
+    const dupUser = db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).get(mobile);
+    if (dupUser) {
+      res.status(409).json({ error: `Mobile Login ID "${mobile}" already exists in Students/Users.` });
+      return;
+    }
+
+    const requestedBatchIds: string[] = Array.isArray(req.body?.batchIds)
+      ? req.body.batchIds.map(String)
+      : (JSON.parse(String(reg.batch_ids_json || '[]')) as string[]);
+    const validBatchIds = requestedBatchIds.filter((bid: string) =>
+      Boolean(db.prepare(`SELECT id FROM batches WHERE id = ?`).get(bid))
+    );
+
+    const studentId = uid('stu');
+    const rollNo = nextRollNo(db);
+    const today = todayISO();
+    const defaultTempPassword = mobile.slice(-4);
+    const cleanEmail = String(reg.email || '').trim().toLowerCase();
+
+    db.prepare(
+      `INSERT INTO students (id, roll_no, name, phone, email, join_date, status, parent_name, parent_phone, parent_email)
+       VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, '')`
+    ).run(
+      studentId,
+      rollNo,
+      String(reg.name).trim(),
+      mobile,
+      cleanEmail,
+      today,
+      String(reg.parent_name || '').trim(),
+      String(reg.parent_phone || '').trim()
+    );
+
+    const generateInvoice = Boolean(req.body?.generateInvoice);
+    for (const bid of validBatchIds) {
+      db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).run(studentId, bid);
+      if (generateInvoice) {
+        const b = db.prepare(`SELECT id, name, monthly_fee FROM batches WHERE id = ?`).get(bid) as
+          | { id: string; name: string; monthly_fee: number }
+          | undefined;
+        if (b) {
+          const month = currentMonthISO();
+          db.prepare(
+            `INSERT INTO fee_invoices (id, student_id, batch_id, title, month, amount, due_date, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'due')`
+          ).run(uid('inv'), studentId, b.id, `Tuition Fee - ${b.name}`, month, b.monthly_fee, `${month}-20`);
+        }
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
+       VALUES (?, ?, ?, ?, 1, 'student', ?, ?, ?)`
+    ).run(
+      uid('u'),
+      mobile,
+      cleanEmail,
+      hashPassword(defaultTempPassword),
+      String(reg.name).trim(),
+      mobile,
+      studentId
+    );
+
+    db.prepare(
+      `UPDATE live_registrations SET status = 'approved', approved_student_id = ?, reviewed_at = ? WHERE id = ?`
+    ).run(studentId, new Date().toISOString(), regId);
+
+    res.json({
+      ok: true,
+      studentId,
+      rollNo,
+      loginId: mobile,
+      tempPassword: defaultTempPassword,
+    });
+  });
+
+  router.delete('/live-registrations/:id', (req, res) => {
+    const regId = String(req.params.id);
+    const existing = db.prepare(`SELECT id FROM live_registrations WHERE id = ?`).get(regId);
+    if (!existing) {
+      res.status(404).json({ error: 'Live registration entry not found.' });
+      return;
+    }
+    db.prepare(`DELETE FROM live_registrations WHERE id = ?`).run(regId);
+    res.json({ ok: true });
   });
 
   // 2. Attendance & Live QR
@@ -1532,6 +1733,24 @@ export function createManageRouter(db: DatabaseSync): Router {
       res.status(400).json({ error: 'geofence_radius_m must be a positive number.' });
       return;
     }
+    const brandColor = String(body.brand_color ?? current.brand_color ?? '#1E3A5F').trim();
+    if (!/^#[0-9a-fA-F]{6}$/.test(brandColor)) {
+      res.status(400).json({ error: 'brand_color must be a valid 6-digit hex color.' });
+      return;
+    }
+    let logoDataUrl: string | null = current.logo_data_url ? String(current.logo_data_url) : null;
+    if (body.logo_data_url !== undefined) {
+      if (!body.logo_data_url) {
+        logoDataUrl = null;
+      } else {
+        const rawLogo = String(body.logo_data_url).trim();
+        if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(rawLogo) || rawLogo.length > 1_500_000) {
+          res.status(400).json({ error: 'Logo must be a PNG, JPEG, or WebP image under 1.5 MB.' });
+          return;
+        }
+        logoDataUrl = rawLogo;
+      }
+    }
 
     db.prepare(
       `UPDATE institute_settings
@@ -1547,10 +1766,8 @@ export function createManageRouter(db: DatabaseSync): Router {
       String(body.website ?? current.website ?? ''),
       String(body.hours ?? current.hours ?? ''),
       String(body.upi_id ?? current.upi_id ?? ''),
-      String(body.brand_color ?? current.brand_color ?? '#1E3A5F'),
-      body.logo_data_url !== undefined
-        ? (body.logo_data_url ? String(body.logo_data_url) : null)
-        : (current.logo_data_url ? String(current.logo_data_url) : null),
+      brandColor,
+      logoDataUrl,
       campusLat,
       campusLng,
       Math.round(geofenceRadiusM),
@@ -1571,6 +1788,35 @@ export function createManageRouter(db: DatabaseSync): Router {
         resend_api_key_masked: apiKey ? `${apiKey.slice(0, 6)}...${apiKey.slice(-4)}` : '',
       },
     });
+  });
+
+  router.post('/change-password', (req: AuthedRequest, res) => {
+    const currentPassword = String(req.body?.currentPassword ?? '');
+    const newPassword = String(req.body?.newPassword ?? '');
+    if (!currentPassword || newPassword.length < 6) {
+      res.status(400).json({ error: 'Current password and a new password (min 6 chars) are required.' });
+      return;
+    }
+    const userRow = db
+      .prepare(`SELECT id, password_hash FROM users WHERE id = ?`)
+      .get(req.user!.id) as { id: string; password_hash: string } | undefined;
+    if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    db.prepare(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`).run(
+      hashPassword(newPassword),
+      req.user!.id
+    );
+    const bearer = req.headers.authorization?.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : undefined;
+    const cookieToken = req.cookies?.laasya_session as string | undefined;
+    const currentToken = bearer || cookieToken || '';
+    if (currentToken) {
+      db.prepare(`DELETE FROM sessions WHERE user_id = ? AND token != ?`).run(req.user!.id, currentToken);
+    }
+    res.json({ ok: true, message: 'Admin password updated successfully.' });
   });
 
   router.post('/settings/test-email', async (_req, res) => {

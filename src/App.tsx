@@ -7,13 +7,16 @@ import {
   setAuthToken,
   type InstituteSettings,
   type LinkedChild,
+  type LiveRegistrationState,
   type User,
 } from './lib/api';
 import { AppShell } from './components/Shell';
 import { Button, Card } from './components/UI';
 import { LoginPage } from './pages/LoginPage';
 import { PublicEnquiryPage } from './pages/PublicEnquiryPage';
+import { LiveRegisterPage } from './pages/LiveRegisterPage';
 import { OwnerDashboard } from './pages/owner/OwnerDashboard';
+import { OwnerLiveRegistrations } from './pages/owner/OwnerLiveRegistrations';
 import { OwnerAttendance } from './pages/owner/OwnerAttendance';
 import { OwnerBatches } from './pages/owner/OwnerBatches';
 import { OwnerStudents } from './pages/owner/OwnerStudents';
@@ -52,8 +55,8 @@ function ForceNewPasswordScreen({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
-    if (newPassword.length < 4) {
-      setError('Password must be at least 4 characters long.');
+    if (newPassword.length < 6) {
+      setError('Password must be at least 6 characters long.');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -91,10 +94,10 @@ function ForceNewPasswordScreen({
             <input
               type="password"
               required
-              minLength={4}
+              minLength={6}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="Enter new password"
+              placeholder="Minimum 6 characters"
               className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-[var(--brand-primary)] focus:outline-none"
             />
           </div>
@@ -103,7 +106,7 @@ function ForceNewPasswordScreen({
             <input
               type="password"
               required
-              minLength={4}
+              minLength={6}
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               placeholder="Re-enter new password"
@@ -142,13 +145,22 @@ function AppRoutes() {
   }, []);
 
   const [institute, setInstitute] = useState<InstituteSettings | null>(null);
+  const [demoMode, setDemoMode] = useState(false);
+  const [liveRegistration, setLiveRegistration] = useState<LiveRegistrationState | null>(null);
   const [pendingFeeCount, setPendingFeeCount] = useState(0);
+  const [pendingLiveRegCount, setPendingLiveRegCount] = useState(0);
   const [booting, setBooting] = useState(true);
 
   const loadInstitute = useCallback(async () => {
     try {
-      const pub = await apiFetch<{ institute: InstituteSettings }>('/api/public/institute');
+      const pub = await apiFetch<{
+        institute: InstituteSettings;
+        demoMode?: boolean;
+        liveRegistration?: LiveRegistrationState;
+      }>('/api/public/institute');
       setInstitute(pub.institute);
+      setDemoMode(Boolean(pub.demoMode));
+      setLiveRegistration(pub.liveRegistration || null);
       applyBrandTheme(pub.institute?.brand_color);
       document.title = pub.institute?.name || 'Laasya Innovations';
     } catch {
@@ -159,15 +171,18 @@ function AppRoutes() {
   const refreshCounts = useCallback(async (role?: string) => {
     if (role !== 'owner') {
       setPendingFeeCount(0);
+      setPendingLiveRegCount(0);
       return;
     }
     try {
-      const dash = await apiFetch<{ metrics: { pendingVerificationCount: number } }>(
-        '/api/manage/dashboard'
-      );
+      const dash = await apiFetch<{
+        metrics: { pendingVerificationCount: number; pendingLiveRegistrationsCount?: number };
+      }>('/api/manage/dashboard');
       setPendingFeeCount(dash.metrics.pendingVerificationCount);
+      setPendingLiveRegCount(dash.metrics.pendingLiveRegistrationsCount || 0);
     } catch {
       setPendingFeeCount(0);
+      setPendingLiveRegCount(0);
     }
   }, []);
 
@@ -225,12 +240,15 @@ function AppRoutes() {
   return (
     <Routes>
       <Route path="/enquire" element={<PublicEnquiryPage />} />
+      <Route path="/live-register" element={<LiveRegisterPage />} />
 
       <Route
         path="/login"
         element={
           <LoginPage
             institute={institute}
+            demoMode={demoMode}
+            liveRegistration={liveRegistration}
             onAuthenticated={loadAuth}
             onDemoSwitch={handleDemoSwitch}
           />
@@ -243,6 +261,8 @@ function AppRoutes() {
           element={
             <LoginPage
               institute={institute}
+              demoMode={demoMode}
+              liveRegistration={liveRegistration}
               onAuthenticated={loadAuth}
               onDemoSwitch={handleDemoSwitch}
             />
@@ -267,7 +287,9 @@ function AppRoutes() {
             <AppShell
               user={user}
               institute={institute}
+              demoMode={demoMode}
               pendingFeeCount={pendingFeeCount}
+              pendingLiveRegCount={pendingLiveRegCount}
               onDemoSwitch={handleDemoSwitch}
               onLogout={handleLogout}
             >
@@ -280,6 +302,10 @@ function AppRoutes() {
                 <Route
                   path="/manage/"
                   element={<OwnerDashboard onRefreshCounts={() => refreshCounts(user.role)} />}
+                />
+                <Route
+                  path="/manage/live-registrations"
+                  element={<OwnerLiveRegistrations onRefreshCounts={() => refreshCounts(user.role)} />}
                 />
                 <Route path="/manage/attendance" element={<OwnerAttendance />} />
                 <Route path="/manage/batches" element={<OwnerBatches />} />
@@ -319,6 +345,7 @@ function AppRoutes() {
             <AppShell
               user={user}
               institute={institute}
+              demoMode={demoMode}
               linkedChildren={linkedChildren}
               selectedChildId={selectedChildId}
               onSelectChild={handleSelectChild}
@@ -330,7 +357,7 @@ function AppRoutes() {
                   path="/app/*"
                   element={
                     user.role === 'student' ? (
-                      <StudentPortal />
+                      <StudentPortal demoMode={demoMode} />
                     ) : (
                       <ParentPortal selectedChildId={selectedChildId} />
                     )

@@ -110,7 +110,7 @@ interface StudentHomeData {
   };
 }
 
-export function StudentPortal() {
+export function StudentPortal({ demoMode = false }: { demoMode?: boolean }) {
   const location = useLocation();
   const navigate = useNavigate();
   const [data, setData] = useState<StudentHomeData | null>(null);
@@ -131,6 +131,54 @@ export function StudentPortal() {
   useEffect(() => {
     load();
   }, [location.pathname]);
+
+  async function handleGpsScan(sessionId?: string, code?: string) {
+    setScanning(true);
+    setScanResult(null);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setScanResult({ ok: false, message: 'Device GPS is not supported in this browser.' });
+      setScanning(false);
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const res = await apiFetch<{ accepted: boolean; batchName: string; distanceMeters: number }>(
+            '/api/student/scan',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                sessionId: sessionId || undefined,
+                sessionCode: code || sessionCodeInput || undefined,
+                lat: pos.coords.latitude,
+                lng: pos.coords.longitude,
+              }),
+            }
+          );
+          setScanResult({
+            ok: true,
+            message: `Checked in to ${res.batchName} (${res.distanceMeters}m from campus).`,
+          });
+          await load();
+        } catch (err) {
+          setScanResult({
+            ok: false,
+            message: err instanceof Error ? err.message : 'Scan rejected',
+          });
+        } finally {
+          setScanning(false);
+        }
+      },
+      (geoErr) => {
+        setScanResult({
+          ok: false,
+          message: `Location permission denied (${geoErr.message}). Enable GPS to mark attendance.`,
+        });
+        setScanning(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  }
 
   async function handleScan(
     mode: 'inside_campus' | 'outside_campus',
@@ -221,23 +269,35 @@ export function StudentPortal() {
                   placeholder="Enter 6-char code"
                   className="flex-1 rounded-md border border-gray-300 px-3 py-2 text-center font-mono text-sm uppercase"
                 />
+                {demoMode ? (
+                  <Button
+                    size="sm"
+                    disabled={!sessionCodeInput || scanning}
+                    onClick={() => handleScan('inside_campus', undefined, sessionCodeInput)}
+                  >
+                    Simulate scan
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    disabled={!sessionCodeInput || scanning}
+                    onClick={() => handleGpsScan(undefined, sessionCodeInput)}
+                  >
+                    {scanning ? 'Locating...' : 'Verify & Check In'}
+                  </Button>
+                )}
+              </div>
+              {demoMode && (
                 <Button
                   size="sm"
+                  variant="outline"
                   disabled={!sessionCodeInput || scanning}
-                  onClick={() => handleScan('inside_campus', undefined, sessionCodeInput)}
+                  className="mt-2"
+                  onClick={() => handleScan('outside_campus', undefined, sessionCodeInput)}
                 >
-                  Simulate scan
+                  Simulate scan from outside campus
                 </Button>
-              </div>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!sessionCodeInput || scanning}
-                className="mt-2"
-                onClick={() => handleScan('outside_campus', undefined, sessionCodeInput)}
-              >
-                Simulate scan from outside campus
-              </Button>
+              )}
             </div>
           </Card>
         ) : (
@@ -260,25 +320,39 @@ export function StudentPortal() {
                 </div>
 
                 <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-                  <Button
-                    size="sm"
-                    disabled={scanning}
-                    onClick={() => handleScan('inside_campus', sess.id)}
-                    className="flex-1"
-                  >
-                    <ScanLine className="h-3.5 w-3.5" />
-                    Simulate scan
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={scanning}
-                    onClick={() => handleScan('outside_campus', sess.id)}
-                    className="flex-1"
-                  >
-                    <MapPinOff className="h-3.5 w-3.5" />
-                    From outside campus
-                  </Button>
+                  {demoMode ? (
+                    <>
+                      <Button
+                        size="sm"
+                        disabled={scanning}
+                        onClick={() => handleScan('inside_campus', sess.id)}
+                        className="flex-1"
+                      >
+                        <ScanLine className="h-3.5 w-3.5" />
+                        Simulate scan
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={scanning}
+                        onClick={() => handleScan('outside_campus', sess.id)}
+                        className="flex-1"
+                      >
+                        <MapPinOff className="h-3.5 w-3.5" />
+                        From outside campus
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      size="sm"
+                      disabled={scanning}
+                      onClick={() => handleGpsScan(sess.id)}
+                      className="flex-1"
+                    >
+                      <ScanLine className="h-3.5 w-3.5" />
+                      {scanning ? 'Verifying GPS...' : 'Check In with Campus GPS'}
+                    </Button>
+                  )}
                 </div>
               </Card>
             ))}

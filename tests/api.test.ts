@@ -204,6 +204,19 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     expect(noBatchStu.status).toBe(201);
 
     const stuLogin = await loginWith('9000222333', 'laasya123');
+    // First login forces password change before portal access
+    const blockedBeforeChange = await request(app)
+      .get('/api/student/home')
+      .set('Authorization', `Bearer ${stuLogin.body.token}`);
+    expect(blockedBeforeChange.status).toBe(403);
+    expect(blockedBeforeChange.body.mustChangePassword).toBe(true);
+
+    const setNewPass = await request(app)
+      .post('/api/auth/set-new-password')
+      .set('Authorization', `Bearer ${stuLogin.body.token}`)
+      .send({ newPassword: 'ZeroBatchNew99' });
+    expect(setNewPass.status).toBe(200);
+
     const homeRes = await request(app)
       .get('/api/student/home')
       .set('Authorization', `Bearer ${stuLogin.body.token}`);
@@ -354,8 +367,8 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
 
     const teacherSwitch = await request(app)
       .post('/api/auth/demo-switch')
-      .send({ accountKey: 'teacher1' });
-    expect(teacherSwitch.status).toBe(400);
+      .send({ accountKey: 'owner' });
+    expect(teacherSwitch.status).toBe(403);
 
     const studentManageRes = await request(app)
       .get('/api/manage/students')
@@ -404,5 +417,207 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       if (origApp === undefined) delete process.env.B2_APPLICATION_KEY;
       else process.env.B2_APPLICATION_KEY = origApp;
     }
+  });
+
+  it('passes penetration-testing controls: headers, QR GPS enforcement, SVG XSS, OTP lockout, login rate limit, and Admin password change', async () => {
+    const pub = await request(app).get('/api/public/institute');
+    expect(pub.status).toBe(200);
+    expect(pub.body.demoMode).toBe(false);
+    expect(pub.headers['x-content-type-options']).toBe('nosniff');
+    expect(pub.headers['x-frame-options']).toBe('DENY');
+    expect(pub.headers['cache-control']).toBe('no-store');
+
+    const adminLogin = await loginWith('Admin', 'admin123');
+    const adminToken = adminLogin.body.token as string;
+
+    // SVG logo XSS rejected
+    const svgLogo = await request(app)
+      .put('/api/manage/settings')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ logo_data_url: 'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+' });
+    expect(svgLogo.status).toBe(400);
+
+    // QR scan in production requires real GPS and blocks simulated inside_campus
+    const qrStart = await request(app)
+      .post('/api/manage/attendance/qr/start')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ batchId: 'b3' });
+    expect(qrStart.status).toBe(201);
+    const sessionCode = qrStart.body.sessionCode as string;
+
+    const s1Login = await loginWith('9000111201', 'laasya123');
+    const s1Token = s1Login.body.token as string;
+
+    const simInside = await request(app)
+      .post('/api/student/scan')
+      .set('Authorization', `Bearer ${s1Token}`)
+      .send({ sessionCode, mode: 'inside_campus' });
+    expect(simInside.status).toBe(403);
+
+    const noCoords = await request(app)
+      .post('/api/student/scan')
+      .set('Authorization', `Bearer ${s1Token}`)
+      .send({ sessionCode });
+    expect(noCoords.status).toBe(400);
+
+    const farGps = await request(app)
+      .post('/api/student/scan')
+      .set('Authorization', `Bearer ${s1Token}`)
+      .send({ sessionCode, lat: 14.9, lng: 78.9 });
+    expect(farGps.status).toBe(403);
+    expect(farGps.body.rejected).toBe(true);
+
+    const nearGps = await request(app)
+      .post('/api/student/scan')
+      .set('Authorization', `Bearer ${s1Token}`)
+      .send({ sessionCode, lat: 14.7246, lng: 78.7323 });
+    expect(nearGps.status).toBe(200);
+    expect(nearGps.body.accepted).toBe(true);
+
+    // OTP brute-force lockout after 5 wrong guesses
+    await request(app).post('/api/auth/forgot-password').send({ identifier: '9000111203' });
+    for (let i = 0; i < 4; i++) {
+      const badOtp = await request(app)
+        .post('/api/auth/reset-with-otp')
+        .send({ identifier: '9000111203', otp: '000000', newPassword: 'ValidPass123' });
+      expect(badOtp.status).toBe(400);
+    }
+    const lockoutOtp = await request(app)
+      .post('/api/auth/reset-with-otp')
+      .send({ identifier: '9000111203', otp: '000000', newPassword: 'ValidPass123' });
+    expect(lockoutOtp.status).toBe(429);
+
+    // Login rate limiting after 12 bad attempts
+    for (let i = 0; i < 12; i++) {
+      const failLogin = await loginWith('9000111201', `wrong-${i}`);
+      expect(failLogin.status).toBe(401);
+    }
+    const rateLimited = await loginWith('9000111201', 'laasya123');
+    expect(rateLimited.status).toBe(429);
+
+    // Admin password update revokes old sessions
+    const adminSecondLogin = await loginWith('Admin', 'admin123');
+    const changePass = await request(app)
+      .post('/api/manage/change-password')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ currentPassword: 'admin123', newPassword: 'StrongAdmin#2026' });
+    expect(changePass.status).toBe(200);
+    const revokedOld = await request(app)
+      .get('/api/manage/students')
+      .set('Authorization', `Bearer ${adminSecondLogin.body.token}`);
+    expect(revokedOld.status).toBe(401);
+  });
+
+  it('supports 30-day Live Registration ON/OFF toggle, Admin notifications, delete fake, and approve with last-4-digits password', async () => {
+    const pubOpen = await request(app).get('/api/public/institute');
+    expect(pubOpen.status).toBe(200);
+    expect(pubOpen.body.liveRegistration.isOpen).toBe(true);
+    expect(pubOpen.body.liveRegistration.daysRemaining).toBeGreaterThanOrEqual(29);
+
+    // Genuine student registers self
+    const regGenuine = await request(app).post('/api/public/live-register').send({
+      name: 'Kiranmai Devi',
+      phone: '9911223344',
+      email: '',
+      parentName: 'Ramesh Babu',
+      parentPhone: '9911223300',
+      batchIds: ['b3'],
+      courses: ['Python', 'MySQL'],
+      qualificationOrSchool: 'B.Sc Computers',
+      address: 'Mydukur',
+    });
+    expect(regGenuine.status).toBe(201);
+
+    // Fake registration submitted
+    const regFake = await request(app).post('/api/public/live-register').send({
+      name: 'Fake Entry',
+      phone: '9988776655',
+      parentName: 'Fake Parent',
+      parentPhone: '9988776600',
+      courses: ['MS Office'],
+    });
+    expect(regFake.status).toBe(201);
+
+    // Duplicate mobile rejected
+    const dupReg = await request(app).post('/api/public/live-register').send({
+      name: 'Kiranmai Duplicate',
+      phone: '9911223344',
+      parentName: 'Ramesh Babu',
+      parentPhone: '9911223300',
+      courses: ['Python'],
+    });
+    expect(dupReg.status).toBe(409);
+
+    const adminLogin = await loginWith('Admin', 'admin123');
+    const adminToken = adminLogin.body.token as string;
+
+    // Notifications + dashboard reflect pending live registrations
+    const notifRes = await request(app)
+      .get('/api/manage/notifications')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(notifRes.status).toBe(200);
+    expect(notifRes.body.pendingLiveRegistrationsCount).toBe(2);
+
+    // Admin turns Live Registration OFF -> public registration blocked
+    const turnOff = await request(app)
+      .post('/api/manage/live-registrations/toggle')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ enabled: false });
+    expect(turnOff.status).toBe(200);
+    expect(turnOff.body.liveRegistration.isOpen).toBe(false);
+
+    const closedPost = await request(app).post('/api/public/live-register').send({
+      name: 'Late Student',
+      phone: '9123456789',
+      parentName: 'Parent',
+      parentPhone: '9123456780',
+      courses: ['Python'],
+    });
+    expect(closedPost.status).toBe(403);
+
+    // Admin turns Live Registration ON again
+    const turnOn = await request(app)
+      .post('/api/manage/live-registrations/toggle')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ enabled: true, resetWindow30Days: true });
+    expect(turnOn.status).toBe(200);
+    expect(turnOn.body.liveRegistration.isOpen).toBe(true);
+
+    // Admin deletes fake entry
+    const delFake = await request(app)
+      .delete(`/api/manage/live-registrations/${regFake.body.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(delFake.status).toBe(200);
+
+    // Admin approves genuine entry -> ID is mobile, temp password is last 4 digits ('3344'), mustChangePassword = true
+    const approveRes = await request(app)
+      .post(`/api/manage/live-registrations/${regGenuine.body.id}/approve`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({});
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.body.loginId).toBe('9911223344');
+    expect(approveRes.body.tempPassword).toBe('3344');
+
+    const stuFirstLogin = await loginWith('9911223344', '3344');
+    expect(stuFirstLogin.status).toBe(200);
+    expect(stuFirstLogin.body.user.mustChangePassword).toBe(true);
+
+    // Forced password change before accessing portal
+    const blockedPortal = await request(app)
+      .get('/api/student/home')
+      .set('Authorization', `Bearer ${stuFirstLogin.body.token}`);
+    expect(blockedPortal.status).toBe(403);
+
+    const setStuPass = await request(app)
+      .post('/api/auth/set-new-password')
+      .set('Authorization', `Bearer ${stuFirstLogin.body.token}`)
+      .send({ newPassword: 'Kiranmai@2026' });
+    expect(setStuPass.status).toBe(200);
+
+    const allowedPortal = await request(app)
+      .get('/api/student/home')
+      .set('Authorization', `Bearer ${stuFirstLogin.body.token}`);
+    expect(allowedPortal.status).toBe(200);
+    expect(allowedPortal.body.profile.name).toBe('Kiranmai Devi');
   });
 });

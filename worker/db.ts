@@ -94,7 +94,68 @@ function offsetMonth(ym: string, months: number): string {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
+let schemaUpgraded = false;
+
+async function ensureSchemaUpgrades(db: D1Database): Promise<void> {
+  if (schemaUpgraded) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS live_registrations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        email TEXT NOT NULL DEFAULT '',
+        parent_name TEXT NOT NULL DEFAULT '',
+        parent_phone TEXT NOT NULL DEFAULT '',
+        batch_ids_json TEXT NOT NULL DEFAULT '[]',
+        courses_json TEXT NOT NULL DEFAULT '[]',
+        address TEXT NOT NULL DEFAULT '',
+        qualification_or_school TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved')) DEFAULT 'pending',
+        approved_student_id TEXT,
+        created_at TEXT NOT NULL,
+        reviewed_at TEXT
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS rate_limits (
+        key TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        reset_at TEXT NOT NULL
+      )`
+    )
+    .run();
+
+  const instCols = (
+    await db.prepare(`PRAGMA table_info(institute_settings)`).all<{ name: string }>()
+  ).results.map((c) => c.name);
+  if (!instCols.includes('live_registration_enabled')) {
+    await db
+      .prepare(`ALTER TABLE institute_settings ADD COLUMN live_registration_enabled INTEGER NOT NULL DEFAULT 1`)
+      .run();
+  }
+  if (!instCols.includes('live_registration_expires_at')) {
+    await db.prepare(`ALTER TABLE institute_settings ADD COLUMN live_registration_expires_at TEXT`).run();
+    const thirtyDaysOut = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    await db
+      .prepare(`UPDATE institute_settings SET live_registration_expires_at = ? WHERE live_registration_expires_at IS NULL`)
+      .bind(thirtyDaysOut)
+      .run();
+  }
+  const otpCols = (
+    await db.prepare(`PRAGMA table_info(password_reset_otps)`).all<{ name: string }>()
+  ).results.map((c) => c.name);
+  if (!otpCols.includes('attempts')) {
+    await db.prepare(`ALTER TABLE password_reset_otps ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`).run();
+  }
+  schemaUpgraded = true;
+}
+
 export async function ensureSeeded(db: D1Database): Promise<void> {
+  await ensureSchemaUpgrades(db);
   const existing = await db
     .prepare('SELECT COUNT(*) as cnt FROM institute_settings')
     .first<{ cnt: number }>();
@@ -102,6 +163,7 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
 
   const today = todayISO();
   const month = currentMonthISO();
+  const thirtyDaysOut = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   const adminPassHash = hashPassword('admin123');
   const studentPassHash = hashPassword('laasya123');
 
@@ -114,8 +176,9 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
           id, name, tagline, address, phone, website, hours, upi_id,
           brand_color, logo_data_url, campus_lat, campus_lng, geofence_radius_m,
           whatsapp_connected, whatsapp_number, active_plan, billing_cycle,
-          admin_email, resend_api_key, resend_from_email
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          admin_email, resend_api_key, resend_from_email,
+          live_registration_enabled, live_registration_expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         1,
@@ -137,7 +200,9 @@ export async function ensureSeeded(db: D1Database): Promise<void> {
         'monthly',
         'official@zenstro.in',
         '',
-        'Laasya Innovations <onboarding@resend.dev>'
+        'Laasya Innovations <onboarding@resend.dev>',
+        1,
+        thirtyDaysOut
       )
   );
 

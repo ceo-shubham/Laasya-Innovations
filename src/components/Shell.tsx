@@ -12,6 +12,7 @@ import {
   Bell,
   CalendarDays,
   UserPlus,
+  UserCheck,
   TrendingUp,
   CalendarOff,
   Settings,
@@ -46,10 +47,20 @@ interface StudentOtpNotice {
   createdAt: string;
 }
 
+interface PendingLiveRegNotice {
+  id: string;
+  name: string;
+  phone: string;
+  courses: string[];
+  createdAt: string;
+}
+
 export function AppShell({
   user,
   institute,
+  demoMode = false,
   pendingFeeCount = 0,
+  pendingLiveRegCount = 0,
   linkedChildren = [],
   selectedChildId = '',
   onSelectChild,
@@ -59,7 +70,9 @@ export function AppShell({
 }: {
   user: User;
   institute: InstituteSettings | null;
+  demoMode?: boolean;
   pendingFeeCount?: number;
+  pendingLiveRegCount?: number;
   linkedChildren?: LinkedChild[];
   selectedChildId?: string;
   onSelectChild?: (childId: string) => void;
@@ -70,6 +83,7 @@ export function AppShell({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [studentOtps, setStudentOtps] = useState<StudentOtpNotice[]>([]);
+  const [pendingRegs, setPendingRegs] = useState<PendingLiveRegNotice[]>([]);
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -78,15 +92,21 @@ export function AppShell({
   useEffect(() => {
     if (!isStaff) return;
     let active = true;
-    const fetchOtps = () => {
-      apiFetch<{ studentOtps: StudentOtpNotice[] }>('/api/manage/notifications')
+    const fetchNotifs = () => {
+      apiFetch<{
+        studentOtps: StudentOtpNotice[];
+        pendingLiveRegistrations?: PendingLiveRegNotice[];
+      }>('/api/manage/notifications')
         .then((res) => {
-          if (active) setStudentOtps(res.studentOtps || []);
+          if (active) {
+            setStudentOtps(res.studentOtps || []);
+            setPendingRegs(res.pendingLiveRegistrations || []);
+          }
         })
         .catch(() => {});
     };
-    fetchOtps();
-    const timer = setInterval(fetchOtps, 15000);
+    fetchNotifs();
+    const timer = setInterval(fetchNotifs, 15000);
     return () => {
       active = false;
       clearInterval(timer);
@@ -98,6 +118,12 @@ export function AppShell({
       group: 'Overview',
       items: [
         { to: '/manage', label: 'Dashboard', icon: LayoutDashboard, end: true },
+        {
+          to: '/manage/live-registrations',
+          label: 'Live Registration',
+          icon: UserCheck,
+          badge: pendingRegs.length || pendingLiveRegCount,
+        },
         { to: '/manage/attendance', label: 'Attendance', icon: QrCode },
         { to: '/manage/fees', label: 'Fees', icon: IndianRupee, badge: pendingFeeCount },
         { to: '/manage/enquiries', label: 'Enquiries', icon: UserPlus },
@@ -290,6 +316,17 @@ export function AppShell({
       </nav>
 
       <div className="border-t border-gray-200 p-3 text-xs">
+        {isStaff && (
+          <a
+            href="/live-register"
+            target="_blank"
+            rel="noreferrer"
+            className="mb-1.5 flex items-center justify-between rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-gray-700 hover:bg-gray-100"
+          >
+            <span>Live Registration Form</span>
+            <ExternalLink className="h-3.5 w-3.5 text-gray-400" />
+          </a>
+        )}
         <a
           href="/enquire"
           target="_blank"
@@ -378,23 +415,23 @@ export function AppShell({
                 <div className="relative">
                   <button
                     type="button"
-                    aria-label="OTP Notifications"
+                    aria-label="Admin Notifications"
                     onClick={() => setNotifOpen((v) => !v)}
                     className="relative inline-flex h-8 w-8 items-center justify-center rounded-md border border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
                   >
                     <Bell className="h-4 w-4" />
-                    {studentOtps.length > 0 && (
+                    {studentOtps.length + pendingRegs.length > 0 && (
                       <span className="absolute -right-1 -top-1 rounded-full bg-red-700 px-1 text-[10px] font-semibold text-white tabular-nums">
-                        {studentOtps.length}
+                        {studentOtps.length + pendingRegs.length}
                       </span>
                     )}
                   </button>
 
                   {notifOpen && (
-                    <div className="absolute right-0 mt-2 w-80 rounded-lg border border-gray-200 bg-white p-3 shadow-lg z-50">
+                    <div className="absolute right-0 z-50 mt-2 w-80 rounded-lg border border-gray-200 bg-white p-3 shadow-lg">
                       <div className="flex items-center justify-between border-b border-gray-100 pb-2">
                         <span className="text-xs font-semibold text-gray-900">
-                          Student Forgot Password OTPs ({studentOtps.length})
+                          Admin Notifications ({studentOtps.length + pendingRegs.length})
                         </span>
                         <button
                           type="button"
@@ -404,29 +441,76 @@ export function AppShell({
                           <X className="h-3.5 w-3.5" />
                         </button>
                       </div>
-                      {studentOtps.length === 0 ? (
-                        <p className="py-4 text-center text-xs text-gray-500">
-                          No active student password reset OTPs.
-                        </p>
-                      ) : (
-                        <div className="mt-2 max-h-64 space-y-2 overflow-y-auto">
-                          {studentOtps.map((o) => (
-                            <div key={o.id} className="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs">
-                              <div className="flex items-center justify-between">
-                                <span className="font-semibold text-gray-900">{o.studentName}</span>
-                                <span className="font-mono font-bold tracking-wider text-amber-900">
-                                  OTP: {o.otpCode}
-                                </span>
-                              </div>
-                              <p className="mt-0.5 text-gray-700">Mobile: {o.mobile}</p>
-                              <p className="mt-0.5 text-[11px] text-gray-500">
-                                {o.email ? `Also emailed to ${o.email}` : 'No email linked (Admin OTP)'} ·{' '}
-                                {formatDateTime(o.createdAt)}
-                              </p>
+                      <div className="mt-2 max-h-72 space-y-2.5 overflow-y-auto">
+                        {pendingRegs.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                                Pending Live Registrations ({pendingRegs.length})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNotifOpen(false);
+                                  navigate('/manage/live-registrations');
+                                }}
+                                className="text-[11px] font-medium text-[var(--brand-primary)] hover:underline"
+                              >
+                                Review all
+                              </button>
                             </div>
-                          ))}
-                        </div>
-                      )}
+                            {pendingRegs.slice(0, 5).map((r) => (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => {
+                                  setNotifOpen(false);
+                                  navigate('/manage/live-registrations');
+                                }}
+                                className="w-full rounded-md border border-blue-200 bg-blue-50 p-2.5 text-left text-xs hover:bg-blue-100"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-gray-900">{r.name}</span>
+                                  <span className="font-mono text-[11px] text-blue-900">{r.phone}</span>
+                                </div>
+                                <p className="mt-0.5 truncate text-[11px] text-gray-600">
+                                  {r.courses.length > 0 ? r.courses.join(', ') : 'New registration'} ·{' '}
+                                  {formatDateTime(r.createdAt)}
+                                </p>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {studentOtps.length > 0 && (
+                          <div className="space-y-1.5">
+                            <span className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                              Student Forgot Password OTPs ({studentOtps.length})
+                            </span>
+                            {studentOtps.map((o) => (
+                              <div key={o.id} className="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs">
+                                <div className="flex items-center justify-between">
+                                  <span className="font-semibold text-gray-900">{o.studentName}</span>
+                                  <span className="font-mono font-bold tracking-wider text-amber-900">
+                                    OTP: {o.otpCode}
+                                  </span>
+                                </div>
+                                <p className="mt-0.5 text-gray-700">Mobile: {o.mobile}</p>
+                                <p className="mt-0.5 text-[11px] text-gray-500">
+                                  {o.email ? `Also emailed to ${o.email}` : 'No email linked (Admin OTP)'} ·{' '}
+                                  {formatDateTime(o.createdAt)}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {studentOtps.length === 0 && pendingRegs.length === 0 && (
+                          <p className="py-4 text-center text-xs text-gray-500">
+                            No pending notifications right now.
+                          </p>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -450,25 +534,36 @@ export function AppShell({
                 </div>
               )}
 
-              <div className="flex items-center gap-1.5">
-                <span className="hidden whitespace-nowrap text-xs text-gray-500 sm:inline">View as:</span>
-                <select
-                  aria-label="Switch portal role"
-                  value={activeSwitchKey}
-                  onChange={async (e) => {
-                    const key = e.target.value as 'owner' | 'student1' | 'student2' | 'parent1';
-                    await onDemoSwitch(key);
-                    if (key === 'owner') navigate('/manage');
-                    else navigate('/app');
-                  }}
-                  className="h-8 max-w-[160px] truncate whitespace-nowrap rounded-md border border-gray-300 bg-white px-2.5 text-xs font-medium text-gray-800 focus:border-[var(--brand-primary)] focus:outline-none sm:max-w-none"
+              {demoMode ? (
+                <div className="flex items-center gap-1.5">
+                  <span className="hidden whitespace-nowrap text-xs text-gray-500 sm:inline">View as:</span>
+                  <select
+                    aria-label="Switch portal role"
+                    value={activeSwitchKey}
+                    onChange={async (e) => {
+                      const key = e.target.value as 'owner' | 'student1' | 'student2' | 'parent1';
+                      await onDemoSwitch(key);
+                      if (key === 'owner') navigate('/manage');
+                      else navigate('/app');
+                    }}
+                    className="h-8 max-w-[160px] truncate whitespace-nowrap rounded-md border border-gray-300 bg-white px-2.5 text-xs font-medium text-gray-800 focus:border-[var(--brand-primary)] focus:outline-none sm:max-w-none"
+                  >
+                    <option value="owner">Admin</option>
+                    <option value="student1">Student: Aarav Reddy</option>
+                    <option value="student2">Student: Ananya Sharma</option>
+                    <option value="parent1">Parent: Srinivas Reddy</option>
+                  </select>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-gray-300 bg-white px-2.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
                 >
-                  <option value="owner">Admin</option>
-                  <option value="student1">Student: Aarav Reddy</option>
-                  <option value="student2">Student: Ananya Sharma</option>
-                  <option value="parent1">Parent: Srinivas Reddy</option>
-                </select>
-              </div>
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Sign Out</span>
+                </button>
+              )}
             </div>
           </div>
 

@@ -2,10 +2,15 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { COURSES, hashPassword, normalizeLoginId, verifyPassword } from '../db.js';
 import {
+  checkRateLimit,
   createSession,
   escapeHtml,
   generateOtpCode,
+  getClientIp,
+  getLiveRegistrationState,
+  isDemoModeEnabled,
   requireAuth,
+  resetRateLimit,
   safeEqualString,
   sendResendEmail,
   uid,
@@ -58,10 +63,11 @@ export function createAuthRouter(db: DatabaseSync): Router {
     const settings = db
       .prepare(
         `SELECT name, tagline, address, phone, website, hours, brand_color, logo_data_url,
-                whatsapp_connected, active_plan, billing_cycle, upi_id
+                whatsapp_connected, active_plan, billing_cycle, upi_id,
+                live_registration_enabled, live_registration_expires_at
          FROM institute_settings WHERE id = 1`
       )
-      .get();
+      .get() as Record<string, unknown> | undefined;
     const batches = db
       .prepare(
         `SELECT b.id, b.code, b.name, b.courses_json, b.days, b.start_time, b.end_time, b.monthly_fee,
@@ -85,6 +91,10 @@ export function createAuthRouter(db: DatabaseSync): Router {
 
     res.json({
       institute: settings,
+      demoMode: isDemoModeEnabled(),
+      liveRegistration: getLiveRegistrationState(
+        settings as { live_registration_enabled?: number | null; live_registration_expires_at?: string | null }
+      ),
       courses: COURSES,
       batches: batches.map((b) => ({
         ...b,
@@ -95,6 +105,12 @@ export function createAuthRouter(db: DatabaseSync): Router {
 
   // Public Admissions / Enquiry form
   router.post('/public/enquire', (req, res) => {
+    const rl = checkRateLimit(db, `enquire:${getClientIp(req)}`, 20, 15 * 60 * 1000);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ error: 'Too many enquiry submissions. Please try again shortly.' });
+      return;
+    }
     const { name, phone, email, courses, preferredTiming, source, demoDate, notes } = req.body ?? {};
     if (!name || !phone || !Array.isArray(courses) || courses.length === 0) {
       res.status(400).json({ error: 'Name, phone number, and at least one course are required.' });
@@ -107,18 +123,112 @@ export function createAuthRouter(db: DatabaseSync): Router {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
-      String(name).trim(),
-      String(phone).trim(),
-      String(email || '').trim(),
-      JSON.stringify(courses),
-      String(preferredTiming || 'Flexible (9:00 AM - 7:00 PM)'),
-      String(source || 'Instagram Bio'),
+      String(name).trim().slice(0, 120),
+      String(phone).trim().slice(0, 30),
+      String(email || '').trim().slice(0, 120),
+      JSON.stringify(courses.slice(0, 12)),
+      String(preferredTiming || 'Flexible (9:00 AM - 7:00 PM)').slice(0, 80),
+      String(source || 'Instagram Bio').slice(0, 60),
       status,
-      demoDate ? String(demoDate) : null,
-      String(notes || '').trim(),
+      demoDate ? String(demoDate).slice(0, 20) : null,
+      String(notes || '').trim().slice(0, 500),
       new Date().toISOString()
     );
     res.status(201).json({ id, status, message: 'Enquiry submitted successfully. Laasya Innovations will contact you shortly.' });
+  });
+
+  // Public 30-day Live Student Self-Registration
+  router.post('/public/live-register', (req, res) => {
+    const rl = checkRateLimit(db, `live_reg:${getClientIp(req)}`, 120, 15 * 60 * 1000);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ error: 'Too many registrations from this network. Please wait a few minutes.' });
+      return;
+    }
+    const settings = db
+      .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
+      .get() as { live_registration_enabled?: number | null; live_registration_expires_at?: string | null } | undefined;
+    if (!getLiveRegistrationState(settings).isOpen) {
+      res.status(403).json({ error: 'Live Registration is currently closed. Please contact Laasya Innovations Admin.' });
+      return;
+    }
+
+    const body = req.body ?? {};
+    const cleanName = String(body.name || '').trim().slice(0, 120);
+    const mobile = normalizeLoginId(String(body.phone || ''));
+    const cleanEmail = String(body.email || '').trim().toLowerCase().slice(0, 120);
+    const parentName = String(body.parentName || '').trim().slice(0, 120);
+    const parentPhone = normalizeLoginId(String(body.parentPhone || ''));
+    const address = String(body.address || '').trim().slice(0, 250);
+    const qualificationOrSchool = String(body.qualificationOrSchool || '').trim().slice(0, 150);
+    const notes = String(body.notes || '').trim().slice(0, 500);
+
+    if (cleanName.length < 2 || !/^\d{10}$/.test(mobile)) {
+      res.status(400).json({ error: 'Full name and a valid 10-digit student mobile number are required.' });
+      return;
+    }
+    if (parentName.length < 2 || !/^\d{10}$/.test(parentPhone)) {
+      res.status(400).json({ error: 'Guardian/parent name and valid 10-digit mobile number are required.' });
+      return;
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address or leave it blank.' });
+      return;
+    }
+
+    const rawBatchIds: string[] = Array.isArray(body.batchIds) ? body.batchIds.map(String) : [];
+    const activeBatches = db.prepare(`SELECT id FROM batches WHERE status = 'Active'`).all() as Array<{ id: string }>;
+    const validBatchSet = new Set(activeBatches.map((b) => b.id));
+    const batchIds = rawBatchIds.filter((bid: string) => validBatchSet.has(bid));
+    const courses = Array.isArray(body.courses) ? body.courses.map((c: unknown) => String(c).trim()).filter(Boolean).slice(0, 10) : [];
+    if (batchIds.length === 0 && courses.length === 0) {
+      res.status(400).json({ error: 'Please select at least one batch or course.' });
+      return;
+    }
+
+    const existingUser = db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).get(mobile);
+    if (existingUser) {
+      res.status(409).json({
+        error: `Mobile number ${mobile} already has an account. Please sign in or use Forgot Password.`,
+      });
+      return;
+    }
+    const pendingDup = db
+      .prepare(`SELECT id FROM live_registrations WHERE phone = ? AND status = 'pending'`)
+      .get(mobile);
+    if (pendingDup) {
+      res.status(409).json({
+        error: `Registration for ${mobile} is already submitted and awaiting Admin verification.`,
+      });
+      return;
+    }
+
+    const id = uid('lreg');
+    db.prepare(
+      `INSERT INTO live_registrations (
+         id, name, phone, email, parent_name, parent_phone, batch_ids_json, courses_json,
+         address, qualification_or_school, notes, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+    ).run(
+      id,
+      cleanName,
+      mobile,
+      cleanEmail,
+      parentName,
+      parentPhone,
+      JSON.stringify(batchIds),
+      JSON.stringify(courses),
+      address,
+      qualificationOrSchool,
+      notes,
+      new Date().toISOString()
+    );
+
+    res.status(201).json({
+      id,
+      loginId: mobile,
+      message: 'Registration submitted! Once Admin verifies and approves your profile, sign in with your mobile number and the last 4 digits of your mobile as temporary password.',
+    });
   });
 
   router.get('/manifest.webmanifest', (_req, res) => {
@@ -166,12 +276,20 @@ export function createAuthRouter(db: DatabaseSync): Router {
       res.status(400).json({ error: 'Login ID and password are required.' });
       return;
     }
+    const rlKey = `login:${getClientIp(req)}:${normalizeLoginId(rawId).toLowerCase()}`;
+    const rl = checkRateLimit(db, rlKey, 12, 15 * 60 * 1000);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ error: 'Too many login attempts. Please wait 15 minutes or use Forgot Password.' });
+      return;
+    }
     const user = findUserByIdentifier(db, rawId);
     if (!user || !verifyPassword(password, user.password_hash)) {
       res.status(401).json({ error: 'Invalid Login ID or password.' });
       return;
     }
 
+    resetRateLimit(db, rlKey);
     const token = createSession(db, user.id);
     res.cookie('laasya_session', token, {
       httpOnly: true,
@@ -188,8 +306,8 @@ export function createAuthRouter(db: DatabaseSync): Router {
   // First-login / teacher-reset forced password creation
   router.post('/auth/set-new-password', requireAuth, (req: AuthedRequest, res) => {
     const newPassword = String(req.body?.newPassword ?? '');
-    if (newPassword.length < 4) {
-      res.status(400).json({ error: 'New password must be at least 4 characters long.' });
+    if (newPassword.length < 6) {
+      res.status(400).json({ error: 'New password must be at least 6 characters long.' });
       return;
     }
     const hash = hashPassword(newPassword);
@@ -197,14 +315,33 @@ export function createAuthRouter(db: DatabaseSync): Router {
       hash,
       req.user!.id
     );
+    const bearer = req.headers.authorization?.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : undefined;
+    const cookieToken = req.cookies?.laasya_session as string | undefined;
+    const currentToken = bearer || cookieToken || '';
+    if (currentToken) {
+      db.prepare(`DELETE FROM sessions WHERE user_id = ? AND token != ?`).run(req.user!.id, currentToken);
+    }
     res.json({ ok: true, mustChangePassword: false });
   });
 
-  // Forgot Password OTP Request (Student, Teacher, or Owner/Admin)
+  // Forgot Password OTP Request (Student or Owner/Admin)
   router.post('/auth/forgot-password', async (req, res) => {
     const rawId = String(req.body?.identifier ?? '').trim();
     if (!rawId) {
       res.status(400).json({ error: 'Enter your Login ID (mobile number or Admin).' });
+      return;
+    }
+    const rl = checkRateLimit(
+      db,
+      `forgot:${getClientIp(req)}:${normalizeLoginId(rawId).toLowerCase()}`,
+      5,
+      15 * 60 * 1000
+    );
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      res.status(429).json({ error: 'Too many OTP requests. Please wait 15 minutes before trying again.' });
       return;
     }
     const user = findUserByIdentifier(db, rawId);
@@ -321,8 +458,8 @@ export function createAuthRouter(db: DatabaseSync): Router {
     const rawId = String(req.body?.identifier ?? '').trim();
     const otp = String(req.body?.otp ?? '').trim();
     const newPassword = String(req.body?.newPassword ?? '');
-    if (!rawId || !otp || newPassword.length < 4) {
-      res.status(400).json({ error: 'Login ID, 6-digit OTP, and a new password (min 4 chars) are required.' });
+    if (!rawId || !otp || newPassword.length < 6) {
+      res.status(400).json({ error: 'Login ID, 6-digit OTP, and a new password (min 6 chars) are required.' });
       return;
     }
 
@@ -334,18 +471,30 @@ export function createAuthRouter(db: DatabaseSync): Router {
 
     const row = db
       .prepare(
-        `SELECT id, otp_code, expires_at FROM password_reset_otps
+        `SELECT id, otp_code, attempts, expires_at FROM password_reset_otps
          WHERE user_id = ? AND used = 0
          ORDER BY created_at DESC LIMIT 1`
       )
-      .get(user.id) as { id: string; otp_code: string; expires_at: string } | undefined;
+      .get(user.id) as { id: string; otp_code: string; attempts: number; expires_at: string } | undefined;
 
-    if (!row || !safeEqualString(row.otp_code, otp)) {
-      res.status(400).json({ error: 'Invalid OTP code.' });
+    if (!row) {
+      res.status(400).json({ error: 'No active OTP found. Please request a new OTP.' });
       return;
     }
     if (new Date(row.expires_at).getTime() < Date.now()) {
+      db.prepare(`UPDATE password_reset_otps SET used = 1 WHERE id = ?`).run(row.id);
       res.status(400).json({ error: 'OTP has expired. Please request a new one.' });
+      return;
+    }
+    if (!safeEqualString(row.otp_code, otp)) {
+      const nextAttempts = (row.attempts || 0) + 1;
+      if (nextAttempts >= 5) {
+        db.prepare(`UPDATE password_reset_otps SET attempts = ?, used = 1 WHERE id = ?`).run(nextAttempts, row.id);
+        res.status(429).json({ error: 'Too many invalid OTP attempts. Please request a new OTP.' });
+        return;
+      }
+      db.prepare(`UPDATE password_reset_otps SET attempts = ? WHERE id = ?`).run(nextAttempts, row.id);
+      res.status(400).json({ error: 'Invalid OTP code.' });
       return;
     }
 
@@ -354,12 +503,17 @@ export function createAuthRouter(db: DatabaseSync): Router {
       user.id
     );
     db.prepare(`UPDATE password_reset_otps SET used = 1 WHERE id = ?`).run(row.id);
+    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(user.id);
 
     res.json({ ok: true, message: 'Password updated. You can now sign in with your new password.' });
   });
 
-  // Quick Demo Switch (Admin + 2 students + parent)
+  // Quick Demo Switch (disabled in production unless ALLOW_DEMO_SWITCH=true)
   router.post('/auth/demo-switch', (req, res) => {
+    if (!isDemoModeEnabled()) {
+      res.status(403).json({ error: 'Quick role switching is disabled in production.' });
+      return;
+    }
     const { accountKey } = req.body ?? {};
     const map: Record<string, string> = {
       owner: 'Admin',

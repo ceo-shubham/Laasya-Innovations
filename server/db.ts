@@ -107,7 +107,9 @@ function initSchema(db: DatabaseSync): void {
       billing_cycle TEXT NOT NULL DEFAULT 'monthly',
       admin_email TEXT NOT NULL DEFAULT 'official@zenstro.in',
       resend_api_key TEXT DEFAULT '',
-      resend_from_email TEXT NOT NULL DEFAULT 'Laasya Innovations <onboarding@resend.dev>'
+      resend_from_email TEXT NOT NULL DEFAULT 'Laasya Innovations <onboarding@resend.dev>',
+      live_registration_enabled INTEGER NOT NULL DEFAULT 1,
+      live_registration_expires_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS users (
@@ -139,6 +141,7 @@ function initSchema(db: DatabaseSync): void {
       otp_code TEXT NOT NULL,
       delivered_to TEXT NOT NULL,
       used INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
       expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
@@ -394,7 +397,51 @@ function initSchema(db: DatabaseSync): void {
       status TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS live_registrations (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      email TEXT NOT NULL DEFAULT '',
+      parent_name TEXT NOT NULL DEFAULT '',
+      parent_phone TEXT NOT NULL DEFAULT '',
+      batch_ids_json TEXT NOT NULL DEFAULT '[]',
+      courses_json TEXT NOT NULL DEFAULT '[]',
+      address TEXT NOT NULL DEFAULT '',
+      qualification_or_school TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK (status IN ('pending', 'approved')) DEFAULT 'pending',
+      approved_student_id TEXT,
+      created_at TEXT NOT NULL,
+      reviewed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS rate_limits (
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL,
+      reset_at TEXT NOT NULL
+    );
   `);
+
+  const instCols = (db.prepare(`PRAGMA table_info(institute_settings)`).all() as Array<{ name: string }>).map(
+    (c) => c.name
+  );
+  if (!instCols.includes('live_registration_enabled')) {
+    db.exec(`ALTER TABLE institute_settings ADD COLUMN live_registration_enabled INTEGER NOT NULL DEFAULT 1;`);
+  }
+  if (!instCols.includes('live_registration_expires_at')) {
+    db.exec(`ALTER TABLE institute_settings ADD COLUMN live_registration_expires_at TEXT;`);
+    const thirtyDaysOut = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    db.prepare(`UPDATE institute_settings SET live_registration_expires_at = ? WHERE live_registration_expires_at IS NULL`).run(
+      thirtyDaysOut
+    );
+  }
+  const otpCols = (db.prepare(`PRAGMA table_info(password_reset_otps)`).all() as Array<{ name: string }>).map(
+    (c) => c.name
+  );
+  if (!otpCols.includes('attempts')) {
+    db.exec(`ALTER TABLE password_reset_otps ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;`);
+  }
 }
 
 function seedIfEmpty(db: DatabaseSync): void {
@@ -406,13 +453,15 @@ function seedIfEmpty(db: DatabaseSync): void {
   const adminPassHash = hashPassword('admin123');
   const studentPassHash = hashPassword('laasya123');
 
+  const thirtyDaysOut = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   db.prepare(`
     INSERT INTO institute_settings (
       id, name, tagline, address, phone, website, hours, upi_id,
       brand_color, logo_data_url, campus_lat, campus_lng, geofence_radius_m,
       whatsapp_connected, whatsapp_number, active_plan, billing_cycle,
-      admin_email, resend_api_key, resend_from_email
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      admin_email, resend_api_key, resend_from_email,
+      live_registration_enabled, live_registration_expires_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     1,
     'Laasya Innovations',
@@ -433,7 +482,9 @@ function seedIfEmpty(db: DatabaseSync): void {
     'monthly',
     'official@zenstro.in',
     process.env.RESEND_API_KEY || '',
-    'Laasya Innovations <onboarding@resend.dev>'
+    'Laasya Innovations <onboarding@resend.dev>',
+    1,
+    thirtyDaysOut
   );
 
   // Single Teacher / Admin

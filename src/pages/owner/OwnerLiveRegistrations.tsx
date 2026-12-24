@@ -1,0 +1,518 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Copy,
+  Power,
+  RefreshCw,
+  Search,
+  Trash2,
+  UserCheck,
+} from 'lucide-react';
+import {
+  apiFetch,
+  formatDate,
+  formatDateTime,
+  type LiveRegistrationState,
+} from '../../lib/api';
+import { Button, Card, Modal, PageHeader, StatusBadge } from '../../components/UI';
+
+interface LiveRegItem {
+  id: string;
+  name: string;
+  phone: string;
+  email: string;
+  parent_name: string;
+  parent_phone: string;
+  batchIds: string[];
+  courses: string[];
+  address: string;
+  qualification_or_school: string;
+  notes: string;
+  status: 'pending' | 'approved';
+  approved_student_id: string | null;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+interface BatchOption {
+  id: string;
+  code: string;
+  name: string;
+  courses: string[];
+}
+
+export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: () => void }) {
+  const [state, setState] = useState<LiveRegistrationState | null>(null);
+  const [pending, setPending] = useState<LiveRegItem[]>([]);
+  const [approved, setApproved] = useState<LiveRegItem[]>([]);
+  const [batches, setBatches] = useState<BatchOption[]>([]);
+  const [tab, setTab] = useState<'pending' | 'approved'>('pending');
+  const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [toggling, setToggling] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const [error, setError] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<LiveRegItem | null>(null);
+  const [batchOverrides, setBatchOverrides] = useState<Record<string, string[]>>({});
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  async function load() {
+    setError('');
+    try {
+      const res = await apiFetch<{
+        liveRegistration: LiveRegistrationState;
+        pending: LiveRegItem[];
+        approved: LiveRegItem[];
+        batches: BatchOption[];
+      }>('/api/manage/live-registrations');
+      setState(res.liveRegistration);
+      setPending(res.pending);
+      setApproved(res.approved);
+      setBatches(res.batches);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load live registrations.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  async function handleToggle(enabled: boolean, resetWindow30Days = false) {
+    setToggling(true);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{ liveRegistration: LiveRegistrationState }>(
+        '/api/manage/live-registrations/toggle',
+        {
+          method: 'POST',
+          body: JSON.stringify({ enabled, resetWindow30Days }),
+        }
+      );
+      setState(res.liveRegistration);
+      setFeedback(
+        resetWindow30Days
+          ? 'Live Registration turned ON for a fresh 30-day window.'
+          : enabled
+            ? 'Live Registration turned ON.'
+            : 'Live Registration turned OFF. Public student self-registration is now closed.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to toggle Live Registration.');
+    } finally {
+      setToggling(false);
+    }
+  }
+
+  function getBatchSelection(reg: LiveRegItem): string[] {
+    return batchOverrides[reg.id] ?? reg.batchIds;
+  }
+
+  function toggleBatchForReg(reg: LiveRegItem, batchId: string) {
+    const current = getBatchSelection(reg);
+    const next = current.includes(batchId)
+      ? current.filter((b) => b !== batchId)
+      : [...current, batchId];
+    setBatchOverrides((prev) => ({ ...prev, [reg.id]: next }));
+  }
+
+  async function handleApprove(reg: LiveRegItem) {
+    setBusyId(reg.id);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await apiFetch<{
+        rollNo: string;
+        loginId: string;
+        tempPassword: string;
+      }>(`/api/manage/live-registrations/${reg.id}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ batchIds: getBatchSelection(reg) }),
+      });
+      setFeedback(
+        `Approved ${reg.name} (${res.rollNo}). Student portal is active — Login ID: ${res.loginId}, Initial Password: ${res.tempPassword} (last 4 digits of mobile). They will be prompted to set a new password on first login.`
+      );
+      await load();
+      onRefreshCounts?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Approval failed.');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    setBusyId(deleteTarget.id);
+    setError('');
+    setFeedback('');
+    try {
+      await apiFetch(`/api/manage/live-registrations/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      setFeedback(`Deleted registration for ${deleteTarget.name} (${deleteTarget.phone}).`);
+      setDeleteTarget(null);
+      await load();
+      onRefreshCounts?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed.');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  function copyShareLink() {
+    const url = `${window.location.origin}/live-register`;
+    navigator.clipboard?.writeText(url).then(() => {
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    });
+  }
+
+  const list = (tab === 'pending' ? pending : approved).filter((r) => {
+    if (!search) return true;
+    const q = search.toLowerCase();
+    return (
+      r.name.toLowerCase().includes(q) ||
+      r.phone.includes(q) ||
+      r.parent_name.toLowerCase().includes(q)
+    );
+  });
+
+  const shareUrl = typeof window !== 'undefined' ? `${window.location.origin}/live-register` : '/live-register';
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Live Student Registration (30-Day Window)"
+        subtitle="Turn self-registration ON so existing coaching students (up to 200+) can submit their own details. Verify and approve genuine students or delete fake entries."
+      />
+
+      {/* ON/OFF Control Card */}
+      <Card>
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-sm font-semibold text-gray-900">Self-Registration Portal Status</h2>
+              <StatusBadge
+                status={state?.isOpen ? 'active' : 'closed'}
+                label={state?.isOpen ? 'ON · Accepting Registrations' : 'OFF · Closed'}
+              />
+            </div>
+            <p className="text-xs text-gray-600">
+              {state?.isOpen
+                ? `${state.daysRemaining} day(s) remaining in the 30-day window (closes ${formatDate(state.expiresAt)}).`
+                : state?.enabled
+                  ? 'The 30-day window has expired. Turn ON with a fresh 30-day window to reopen.'
+                  : 'Currently turned OFF by Admin. Students cannot submit registrations while OFF.'}
+            </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-gray-500">Share Link:</span>
+              <code className="rounded border border-gray-200 bg-gray-50 px-2 py-1 font-mono text-[11px] text-gray-800">
+                {shareUrl}
+              </code>
+              <Button type="button" size="sm" variant="outline" onClick={copyShareLink}>
+                <Copy className="h-3.5 w-3.5" />
+                {copiedLink ? 'Copied' : 'Copy Link'}
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {state?.isOpen ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="danger"
+                disabled={toggling}
+                onClick={() => handleToggle(false)}
+              >
+                <Power className="h-3.5 w-3.5" />
+                Turn OFF
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                disabled={toggling}
+                onClick={() => handleToggle(true, true)}
+              >
+                <Power className="h-3.5 w-3.5" />
+                Turn ON (30 Days)
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={toggling}
+              onClick={() => handleToggle(true, true)}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Reset 30-Day Window
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      {feedback && (
+        <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900">
+          {feedback}
+        </div>
+      )}
+      {error && (
+        <div className="rounded-md border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700">
+          {error}
+        </div>
+      )}
+
+      {/* Queue Tabs + Search */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex gap-2">
+          <Button
+            size="sm"
+            variant={tab === 'pending' ? 'primary' : 'outline'}
+            onClick={() => setTab('pending')}
+          >
+            Pending Verification ({pending.length})
+          </Button>
+          <Button
+            size="sm"
+            variant={tab === 'approved' ? 'primary' : 'outline'}
+            onClick={() => setTab('approved')}
+          >
+            Approved ({approved.length})
+          </Button>
+        </div>
+        <div className="relative w-full sm:w-72">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-gray-400" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search by student name or mobile..."
+            className="w-full rounded-md border border-gray-300 bg-white py-2 pl-9 pr-3 text-sm focus:border-[var(--brand-primary)] focus:outline-none"
+          />
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="py-10 text-center text-sm text-gray-500">Loading registrations...</div>
+      ) : list.length === 0 ? (
+        <Card>
+          <p className="py-8 text-center text-xs text-gray-500">
+            {tab === 'pending'
+              ? 'No pending live registrations waiting for approval.'
+              : 'No approved live registrations yet.'}
+          </p>
+        </Card>
+      ) : (
+        <div className="space-y-3">
+          {list.map((reg) => {
+            const selectedBatches = getBatchSelection(reg);
+            return (
+              <Card key={reg.id}>
+                <div className="grid gap-4 lg:grid-cols-12">
+                  <div className="space-y-1.5 lg:col-span-8">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-gray-900">{reg.name}</h3>
+                      <StatusBadge
+                        status={reg.status === 'approved' ? 'paid' : 'pending_verification'}
+                        label={reg.status === 'approved' ? 'Approved' : 'Pending Approval'}
+                      />
+                      <span className="text-[11px] text-gray-500">
+                        Submitted: {formatDateTime(reg.created_at)}
+                      </span>
+                    </div>
+
+                    <div className="grid gap-x-6 gap-y-1 text-xs text-gray-700 sm:grid-cols-2">
+                      <p>
+                        <span className="text-gray-500">Student Mobile (Login ID):</span>{' '}
+                        <span className="font-mono font-semibold">{reg.phone}</span>
+                      </p>
+                      <p>
+                        <span className="text-gray-500">Initial Password:</span>{' '}
+                        <span className="font-mono">{reg.phone.slice(-4)}</span> (last 4 digits)
+                      </p>
+                      <p>
+                        <span className="text-gray-500">Guardian:</span> {reg.parent_name} (
+                        <span className="font-mono">{reg.parent_phone}</span>)
+                      </p>
+                      <p>
+                        <span className="text-gray-500">Email:</span> {reg.email || 'Not provided'}
+                      </p>
+                      {reg.qualification_or_school && (
+                        <p>
+                          <span className="text-gray-500">College/Qualification:</span>{' '}
+                          {reg.qualification_or_school}
+                        </p>
+                      )}
+                      {reg.address && (
+                        <p>
+                          <span className="text-gray-500">Address:</span> {reg.address}
+                        </p>
+                      )}
+                    </div>
+
+                    {reg.courses.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <span className="text-[11px] font-medium text-gray-500">Courses:</span>
+                        {reg.courses.map((c) => (
+                          <span
+                            key={c}
+                            className="rounded border border-gray-200 bg-gray-50 px-2 py-0.5 text-[11px] font-medium text-gray-700"
+                          >
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {reg.notes && (
+                      <p className="rounded border border-gray-100 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-600">
+                        Note: {reg.notes}
+                      </p>
+                    )}
+
+                    {reg.status === 'pending' && batches.length > 0 && (
+                      <div className="pt-2">
+                        <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                          Assign Batches Upon Approval
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {batches.map((b) => {
+                            const active = selectedBatches.includes(b.id);
+                            return (
+                              <button
+                                key={b.id}
+                                type="button"
+                                onClick={() => toggleBatchForReg(reg, b.id)}
+                                className={`rounded border px-2 py-1 text-[11px] font-medium transition ${
+                                  active
+                                    ? 'border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] text-[var(--brand-primary)]'
+                                    : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
+                                }`}
+                              >
+                                {b.code} ({b.name})
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col justify-between gap-2 border-t border-gray-100 pt-3 lg:col-span-4 lg:border-l lg:border-t-0 lg:pl-4 lg:pt-0">
+                    {reg.status === 'pending' ? (
+                      <div className="flex flex-wrap gap-2 lg:flex-col">
+                        <Button
+                          size="sm"
+                          disabled={busyId === reg.id}
+                          onClick={() => handleApprove(reg)}
+                        >
+                          <UserCheck className="h-3.5 w-3.5" />
+                          {busyId === reg.id ? 'Approving...' : 'Approve & Create Account'}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={busyId === reg.id}
+                          onClick={() => setDeleteTarget(reg)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete Registration
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="rounded-md border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
+                        <p className="flex items-center gap-1.5 font-semibold">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Account Approved
+                        </p>
+                        <p className="mt-1 text-[11px]">
+                          Reviewed: {formatDateTime(reg.reviewed_at)}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal with Full Student Info in English */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title="Confirm Delete Registration"
+        subtitle="Verify all details carefully before deleting."
+      >
+        {deleteTarget && (
+          <div className="space-y-4">
+            <div className="flex items-start gap-2.5 rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-900">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+              <p className="font-medium">
+                Are you sure this student is not enrolled in the coaching center and you want to
+                permanently delete this registration?
+              </p>
+            </div>
+
+            <div className="space-y-1.5 rounded-md border border-gray-200 bg-gray-50 p-3 text-xs text-gray-800">
+              <p>
+                <span className="font-semibold">Student Name:</span> {deleteTarget.name}
+              </p>
+              <p>
+                <span className="font-semibold">Student Mobile:</span>{' '}
+                <span className="font-mono">{deleteTarget.phone}</span>
+              </p>
+              <p>
+                <span className="font-semibold">Email:</span> {deleteTarget.email || 'Not provided'}
+              </p>
+              <p>
+                <span className="font-semibold">Guardian:</span> {deleteTarget.parent_name} (
+                <span className="font-mono">{deleteTarget.parent_phone}</span>)
+              </p>
+              <p>
+                <span className="font-semibold">Selected Courses:</span>{' '}
+                {deleteTarget.courses.join(', ') || 'None'}
+              </p>
+              <p>
+                <span className="font-semibold">College/Qualification:</span>{' '}
+                {deleteTarget.qualification_or_school || 'Not provided'}
+              </p>
+              <p>
+                <span className="font-semibold">Address:</span>{' '}
+                {deleteTarget.address || 'Not provided'}
+              </p>
+              <p>
+                <span className="font-semibold">Submitted At:</span>{' '}
+                {formatDateTime(deleteTarget.created_at)}
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setDeleteTarget(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                disabled={busyId === deleteTarget.id}
+                onClick={handleConfirmDelete}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {busyId === deleteTarget.id ? 'Deleting...' : 'Yes, Delete Registration'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}
