@@ -55,6 +55,27 @@ interface PendingLiveRegNotice {
   createdAt: string;
 }
 
+const SEEN_NOTIFS_KEY_PREFIX = 'laasya_seen_admin_notifs_';
+
+function readSeenNotifIds(userId: string): string[] {
+  try {
+    const raw = window.localStorage.getItem(`${SEEN_NOTIFS_KEY_PREFIX}${userId}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSeenNotifIds(userId: string, ids: string[]) {
+  try {
+    window.localStorage.setItem(`${SEEN_NOTIFS_KEY_PREFIX}${userId}`, JSON.stringify(ids));
+  } catch {
+    // ignore storage errors in restricted browsing contexts
+  }
+}
+
 export function AppShell({
   user,
   institute,
@@ -84,10 +105,34 @@ export function AppShell({
   const [notifOpen, setNotifOpen] = useState(false);
   const [studentOtps, setStudentOtps] = useState<StudentOtpNotice[]>([]);
   const [pendingRegs, setPendingRegs] = useState<PendingLiveRegNotice[]>([]);
+  const [seenNotifIds, setSeenNotifIds] = useState<string[]>(() => readSeenNotifIds(user.id));
+  const [openedNewIds, setOpenedNewIds] = useState<string[]>([]);
   const location = useLocation();
   const navigate = useNavigate();
 
   const isStaff = user.role === 'owner';
+
+  useEffect(() => {
+    setSeenNotifIds(readSeenNotifIds(user.id));
+  }, [user.id]);
+
+  function markNotifIdsSeen(idsToMark: string[]) {
+    if (idsToMark.length === 0) return;
+    setSeenNotifIds((prev) => {
+      const nextSet = new Set(prev);
+      let changed = false;
+      for (const id of idsToMark) {
+        if (!nextSet.has(id)) {
+          nextSet.add(id);
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      const next = Array.from(nextSet);
+      writeSeenNotifIds(user.id, next);
+      return next;
+    });
+  }
 
   useEffect(() => {
     if (!isStaff) return;
@@ -98,10 +143,27 @@ export function AppShell({
         pendingLiveRegistrations?: PendingLiveRegNotice[];
       }>('/api/manage/notifications')
         .then((res) => {
-          if (active) {
-            setStudentOtps(res.studentOtps || []);
-            setPendingRegs(res.pendingLiveRegistrations || []);
-          }
+          if (!active) return;
+          const nextOtps = res.studentOtps || [];
+          const nextRegs = res.pendingLiveRegistrations || [];
+          setStudentOtps(nextOtps);
+          setPendingRegs(nextRegs);
+          const activeKeys = new Set([
+            ...nextOtps.map((o) => `otp:${o.id}`),
+            ...nextRegs.map((r) => `reg:${r.id}`),
+          ]);
+          setSeenNotifIds((prev) => {
+            const nextSet = new Set(prev.filter((k) => activeKeys.has(k)));
+            if (location.pathname === '/manage/live-registrations') {
+              for (const r of nextRegs) nextSet.add(`reg:${r.id}`);
+            }
+            const next = Array.from(nextSet);
+            if (next.length !== prev.length || next.some((v, i) => v !== prev[i])) {
+              writeSeenNotifIds(user.id, next);
+              return next;
+            }
+            return prev;
+          });
         })
         .catch(() => {});
     };
@@ -111,7 +173,33 @@ export function AppShell({
       active = false;
       clearInterval(timer);
     };
-  }, [isStaff, location.pathname]);
+  }, [isStaff, location.pathname, user.id, pendingLiveRegCount]);
+
+  useEffect(() => {
+    if (isStaff && location.pathname === '/manage/live-registrations' && pendingRegs.length > 0) {
+      markNotifIdsSeen(pendingRegs.map((r) => `reg:${r.id}`));
+    }
+  }, [isStaff, location.pathname, pendingRegs]);
+
+  const seenSet = new Set(seenNotifIds);
+  const allNotifIds = [
+    ...pendingRegs.map((r) => `reg:${r.id}`),
+    ...studentOtps.map((o) => `otp:${o.id}`),
+  ];
+  const unseenNotifCount = allNotifIds.filter((id) => !seenSet.has(id)).length;
+  const totalNotifCount = allNotifIds.length;
+  const openedNewSet = new Set(openedNewIds);
+
+  function handleToggleNotifBell() {
+    if (!notifOpen) {
+      const currentlyUnseen = allNotifIds.filter((id) => !seenSet.has(id));
+      setOpenedNewIds(currentlyUnseen);
+      markNotifIdsSeen(allNotifIds);
+      setNotifOpen(true);
+    } else {
+      setNotifOpen(false);
+    }
+  }
 
   const ownerGroups: Array<{ group: string; items: NavItem[] }> = [
     {
@@ -416,13 +504,13 @@ export function AppShell({
                   <button
                     type="button"
                     aria-label="Admin Notifications"
-                    onClick={() => setNotifOpen((v) => !v)}
+                    onClick={handleToggleNotifBell}
                     className="relative inline-flex h-8 w-8 items-center justify-center rounded-md border border-gray-300 bg-white text-gray-700 hover:bg-gray-50"
                   >
                     <Bell className="h-4 w-4" />
-                    {studentOtps.length + pendingRegs.length > 0 && (
+                    {unseenNotifCount > 0 && (
                       <span className="absolute -right-1 -top-1 rounded-full bg-red-700 px-1 text-[10px] font-semibold text-white tabular-nums">
-                        {studentOtps.length + pendingRegs.length}
+                        {unseenNotifCount}
                       </span>
                     )}
                   </button>
@@ -431,7 +519,7 @@ export function AppShell({
                     <div className="absolute right-0 z-50 mt-2 w-80 rounded-lg border border-gray-200 bg-white p-3 shadow-lg">
                       <div className="flex items-center justify-between border-b border-gray-100 pb-2">
                         <span className="text-xs font-semibold text-gray-900">
-                          Admin Notifications ({studentOtps.length + pendingRegs.length})
+                          Admin Notifications{totalNotifCount > 0 ? ` (${totalNotifCount})` : ''}
                         </span>
                         <button
                           type="button"
@@ -451,6 +539,7 @@ export function AppShell({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  markNotifIdsSeen(allNotifIds);
                                   setNotifOpen(false);
                                   navigate('/manage/live-registrations');
                                 }}
@@ -459,26 +548,34 @@ export function AppShell({
                                 Review all
                               </button>
                             </div>
-                            {pendingRegs.slice(0, 5).map((r) => (
-                              <button
-                                key={r.id}
-                                type="button"
-                                onClick={() => {
-                                  setNotifOpen(false);
-                                  navigate('/manage/live-registrations');
-                                }}
-                                className="w-full rounded-md border border-blue-200 bg-blue-50 p-2.5 text-left text-xs hover:bg-blue-100"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="font-semibold text-gray-900">{r.name}</span>
-                                  <span className="font-mono text-[11px] text-blue-900">{r.phone}</span>
-                                </div>
-                                <p className="mt-0.5 truncate text-[11px] text-gray-600">
-                                  {r.courses.length > 0 ? r.courses.join(', ') : 'New registration'} ·{' '}
-                                  {formatDateTime(r.createdAt)}
-                                </p>
-                              </button>
-                            ))}
+                            {pendingRegs.slice(0, 5).map((r) => {
+                              const isNew = openedNewSet.has(`reg:${r.id}`);
+                              return (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  onClick={() => {
+                                    markNotifIdsSeen([`reg:${r.id}`]);
+                                    setNotifOpen(false);
+                                    navigate('/manage/live-registrations');
+                                  }}
+                                  className={`w-full rounded-md border p-2.5 text-left text-xs transition ${
+                                    isNew
+                                      ? 'border-blue-200 bg-blue-50 hover:bg-blue-100'
+                                      : 'border-gray-200 bg-gray-50 hover:bg-gray-100'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-semibold text-gray-900">{r.name}</span>
+                                    <span className="font-mono text-[11px] text-blue-900">{r.phone}</span>
+                                  </div>
+                                  <p className="mt-0.5 truncate text-[11px] text-gray-600">
+                                    {r.courses.length > 0 ? r.courses.join(', ') : 'New registration'} ·{' '}
+                                    {formatDateTime(r.createdAt)}
+                                  </p>
+                                </button>
+                              );
+                            })}
                           </div>
                         )}
 
@@ -487,21 +584,31 @@ export function AppShell({
                             <span className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500">
                               Student Forgot Password OTPs ({studentOtps.length})
                             </span>
-                            {studentOtps.map((o) => (
-                              <div key={o.id} className="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs">
-                                <div className="flex items-center justify-between">
-                                  <span className="font-semibold text-gray-900">{o.studentName}</span>
-                                  <span className="font-mono font-bold tracking-wider text-amber-900">
-                                    OTP: {o.otpCode}
-                                  </span>
+                            {studentOtps.map((o) => {
+                              const isNew = openedNewSet.has(`otp:${o.id}`);
+                              return (
+                                <div
+                                  key={o.id}
+                                  className={`rounded-md border p-2.5 text-xs ${
+                                    isNew
+                                      ? 'border-amber-200 bg-amber-50'
+                                      : 'border-gray-200 bg-gray-50'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between">
+                                    <span className="font-semibold text-gray-900">{o.studentName}</span>
+                                    <span className="font-mono font-bold tracking-wider text-amber-900">
+                                      OTP: {o.otpCode}
+                                    </span>
+                                  </div>
+                                  <p className="mt-0.5 text-gray-700">Mobile: {o.mobile}</p>
+                                  <p className="mt-0.5 text-[11px] text-gray-500">
+                                    {o.email ? `Also emailed to ${o.email}` : 'No email linked (Admin OTP)'} ·{' '}
+                                    {formatDateTime(o.createdAt)}
+                                  </p>
                                 </div>
-                                <p className="mt-0.5 text-gray-700">Mobile: {o.mobile}</p>
-                                <p className="mt-0.5 text-[11px] text-gray-500">
-                                  {o.email ? `Also emailed to ${o.email}` : 'No email linked (Admin OTP)'} ·{' '}
-                                  {formatDateTime(o.createdAt)}
-                                </p>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
 
