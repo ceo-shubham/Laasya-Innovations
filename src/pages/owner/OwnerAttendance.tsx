@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { QrCode, Users, CheckCircle2, XCircle, MapPin, RefreshCw } from 'lucide-react';
+import { QrCode, CheckCircle2, XCircle, MapPin, RefreshCw } from 'lucide-react';
 import { apiFetch, formatDateTime, localTodayISO } from '../../lib/api';
 import { Button, Card, PageHeader, StatusBadge } from '../../components/UI';
 
@@ -135,26 +135,6 @@ export function OwnerAttendance() {
       setFeedback(res.alreadyActive ? 'Live QR session is already active for this batch.' : 'Live QR attendance session started.');
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Unable to start QR session.');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleSimulateScan(sessionId: string) {
-    setBusy(true);
-    try {
-      const res = await apiFetch<{ simulatedCount: number; remainingUnscanned: number }>(
-        `/api/manage/attendance/qr/${sessionId}/simulate`,
-        { method: 'POST' }
-      );
-      await load();
-      setFeedback(
-        res.simulatedCount > 0
-          ? `Simulated ${res.simulatedCount} student scan(s). ${res.remainingUnscanned} remaining.`
-          : 'All enrolled students in this batch have already scanned.'
-      );
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to simulate scan.');
     } finally {
       setBusy(false);
     }
@@ -324,16 +304,6 @@ export function OwnerAttendance() {
                   </div>
 
                   <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busy}
-                      onClick={() => handleSimulateScan(sess.id)}
-                      className="flex-1"
-                    >
-                      <Users className="h-3.5 w-3.5" />
-                      Simulate students scanning
-                    </Button>
                     <Button
                       size="sm"
                       variant="danger"

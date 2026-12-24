@@ -675,53 +675,6 @@ export function registerManageRoutes(
     return c.json({ ok: true, sessionId: session.id, sessionCode: nextCode });
   });
 
-  app.post('/api/manage/attendance/qr/:sessionId/simulate', async (c) => {
-    const db = c.env.DB;
-    const sessionId = c.req.param('sessionId');
-    const session = await db
-      .prepare(`SELECT q.*, b.name as batch_name FROM qr_sessions q JOIN batches b ON b.id = q.batch_id WHERE q.id = ?`)
-      .bind(sessionId)
-      .first<{ id: string; batch_id: string; batch_name: string; date: string; status: string }>();
-
-    if (!session || session.status !== 'active') return c.json({ error: 'Active QR session not found' }, 404);
-
-    const unscanned = (
-      await db
-        .prepare(
-          `SELECT s.id, s.name, s.parent_name, s.parent_phone
-           FROM student_batches sb
-           JOIN students s ON s.id = sb.student_id
-           WHERE sb.batch_id = ?
-             AND NOT EXISTS (
-               SELECT 1 FROM attendance_records ar
-               WHERE ar.batch_id = sb.batch_id AND ar.student_id = s.id AND ar.date = ?
-             )
-           ORDER BY s.roll_no ASC`
-        )
-        .bind(session.batch_id, session.date)
-        .all<{ id: string; name: string; parent_name: string; parent_phone: string }>()
-    ).results;
-
-    const toScan = unscanned.slice(0, Math.min(2, unscanned.length));
-    const now = new Date().toISOString();
-    for (let i = 0; i < toScan.length; i++) {
-      const st = toScan[i];
-      const dist = 14 + i * 9;
-      await db
-        .prepare(
-          `INSERT INTO attendance_records (id, batch_id, student_id, date, status, source, qr_session_id, distance_m, marked_at)
-           VALUES (?, ?, ?, ?, 'present', 'qr', ?, ?, ?)`
-        )
-        .bind(uid('att'), session.batch_id, st.id, session.date, session.id, dist, now)
-        .run();
-
-      await createAlert(db, st.id, 'attendance', `Checked In: ${session.batch_name}`, `${st.name} scanned campus QR (${dist}m from campus) for ${session.batch_name}.`);
-      await recordWhatsApp(db, `${st.parent_name} (Parent of ${st.name})`, st.parent_phone, 'attendance_checkin', `Laasya Innovations: ${st.name} checked in for ${session.batch_name} via Campus QR.`);
-    }
-
-    return c.json({ simulatedCount: toScan.length, remainingUnscanned: unscanned.length - toScan.length });
-  });
-
   app.post('/api/manage/attendance/qr/:sessionId/close', async (c) => {
     const db = c.env.DB;
     const sessionId = c.req.param('sessionId');
