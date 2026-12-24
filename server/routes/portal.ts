@@ -9,6 +9,7 @@ import {
   isDemoModeEnabled,
   recordWhatsApp,
   requireRole,
+  safeEqualString,
   uid,
   type AuthedRequest,
 } from '../helpers.js';
@@ -88,11 +89,15 @@ export function createStudentRouter(db: DatabaseSync): Router {
     const attendancePercentage = totalAtt > 0 ? Math.round((presentAtt / totalAtt) * 100) : 100;
 
     const batchIds = batches.map((b) => b.id as string);
+    db.prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE status = 'active' AND date < ?`).run(
+      new Date().toISOString(),
+      today
+    );
     const activeQrSessions =
       batchIds.length > 0
         ? (db
             .prepare(
-              `SELECT q.id, q.batch_id, b.name as batch_name, b.code as batch_code, q.session_code, q.date,
+              `SELECT q.id, q.batch_id, b.name as batch_name, b.code as batch_code, q.date,
                       q.campus_lat, q.campus_lng, q.radius_m, q.started_at,
                       (SELECT ar.status FROM attendance_records ar WHERE ar.batch_id = q.batch_id AND ar.student_id = ? AND ar.date = q.date) as my_status
                FROM qr_sessions q
@@ -187,13 +192,18 @@ export function createStudentRouter(db: DatabaseSync): Router {
     const { sessionId, sessionCode, lat, lng, mode } = req.body ?? {};
     const today = todayISO();
 
+    db.prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE status = 'active' AND date < ?`).run(
+      new Date().toISOString(),
+      today
+    );
+
     const session = sessionId
       ? (db
           .prepare(
             `SELECT q.*, b.name as batch_name FROM qr_sessions q JOIN batches b ON b.id = q.batch_id
-             WHERE q.id = ? AND q.status = 'active'`
+             WHERE q.id = ? AND q.date = ? AND q.status = 'active'`
           )
-          .get(sessionId) as Record<string, unknown> | undefined)
+          .get(sessionId, today) as Record<string, unknown> | undefined)
       : sessionCode
         ? (db
             .prepare(
@@ -204,8 +214,22 @@ export function createStudentRouter(db: DatabaseSync): Router {
         : undefined;
 
     if (!session) {
-      res.status(404).json({ error: 'No active QR attendance session found for that code.' });
+      res.status(404).json({ error: 'No active QR attendance session found for today.' });
       return;
+    }
+    if (!isDemoModeEnabled()) {
+      const submittedCode = String(sessionCode || '').trim().toUpperCase();
+      const expectedCode = String(session.session_code || '').trim().toUpperCase();
+      if (!submittedCode) {
+        res.status(400).json({ error: 'Enter or scan today’s live classroom QR code to mark attendance.' });
+        return;
+      }
+      if (!safeEqualString(submittedCode, expectedCode)) {
+        res.status(403).json({
+          error: 'Invalid or expired classroom QR code. Please scan the latest QR shown in class.',
+        });
+        return;
+      }
     }
 
     // Verify student is enrolled in this batch

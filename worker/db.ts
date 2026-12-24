@@ -55,7 +55,8 @@ export function uid(prefix: string): string {
 }
 
 export function todayISO(): string {
-  const d = new Date();
+  // Always compute Indian Standard Time (UTC+05:30) so Worker dates match campus local dates.
+  const d = new Date(Date.now() + 330 * 60 * 1000);
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, '0');
   const day = String(d.getUTCDate()).padStart(2, '0');

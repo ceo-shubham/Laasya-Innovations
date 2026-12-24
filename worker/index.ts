@@ -614,12 +614,17 @@ app.get('/api/student/home', async (c) => {
   const batchIds = batches.map((b) => String(b.id));
   const placeholders = batchIds.map(() => '?').join(',');
 
+  await db
+    .prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE status = 'active' AND date < ?`)
+    .bind(new Date().toISOString(), today)
+    .run();
+
   const activeQrSessions =
     batchIds.length > 0
       ? (
           await db
             .prepare(
-              `SELECT q.id, q.batch_id, b.name as batch_name, b.code as batch_code, q.session_code, q.date,
+              `SELECT q.id, q.batch_id, b.name as batch_name, b.code as batch_code, q.date,
                       q.campus_lat, q.campus_lng, q.radius_m, q.started_at,
                       (SELECT ar.status FROM attendance_records ar WHERE ar.batch_id = q.batch_id AND ar.student_id = ? AND ar.date = q.date) as my_status
                FROM qr_sessions q JOIN batches b ON b.id = q.batch_id
@@ -703,13 +708,28 @@ app.post('/api/student/scan', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { sessionId?: string; sessionCode?: string; lat?: number; lng?: number; mode?: string };
   const today = todayISO();
 
+  await db
+    .prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE status = 'active' AND date < ?`)
+    .bind(new Date().toISOString(), today)
+    .run();
+
   const session = body.sessionId
-    ? await db.prepare(`SELECT q.*, b.name as batch_name FROM qr_sessions q JOIN batches b ON b.id = q.batch_id WHERE q.id = ? AND q.status = 'active'`).bind(body.sessionId).first<Record<string, unknown>>()
+    ? await db.prepare(`SELECT q.*, b.name as batch_name FROM qr_sessions q JOIN batches b ON b.id = q.batch_id WHERE q.id = ? AND q.date = ? AND q.status = 'active'`).bind(body.sessionId, today).first<Record<string, unknown>>()
     : body.sessionCode
       ? await db.prepare(`SELECT q.*, b.name as batch_name FROM qr_sessions q JOIN batches b ON b.id = q.batch_id WHERE UPPER(q.session_code) = UPPER(?) AND q.date = ? AND q.status = 'active'`).bind(body.sessionCode.trim(), today).first<Record<string, unknown>>()
       : null;
 
-  if (!session) return c.json({ error: 'No active QR attendance session found for that code.' }, 404);
+  if (!session) return c.json({ error: 'No active QR attendance session found for today.' }, 404);
+  if (!isDemoModeEnabled(c.env)) {
+    const submittedCode = String(body.sessionCode || '').trim().toUpperCase();
+    const expectedCode = String(session.session_code || '').trim().toUpperCase();
+    if (!submittedCode) {
+      return c.json({ error: 'Enter or scan today’s live classroom QR code to mark attendance.' }, 400);
+    }
+    if (!safeEqualString(submittedCode, expectedCode)) {
+      return c.json({ error: 'Invalid or expired classroom QR code. Please scan the latest QR shown in class.' }, 403);
+    }
+  }
   const enrolled = await db.prepare(`SELECT 1 FROM student_batches WHERE student_id = ? AND batch_id = ?`).bind(studentId, String(session.batch_id)).first();
   if (!enrolled) return c.json({ error: 'You are not enrolled in this batch.' }, 403);
 

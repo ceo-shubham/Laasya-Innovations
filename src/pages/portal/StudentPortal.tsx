@@ -49,7 +49,6 @@ interface StudentHomeData {
     batch_id: string;
     batch_name: string;
     batch_code: string;
-    session_code: string;
     date: string;
     radius_m: number;
     my_status: string | null;
@@ -116,6 +115,7 @@ export function StudentPortal({ demoMode = false }: { demoMode?: boolean }) {
   const [data, setData] = useState<StudentHomeData | null>(null);
   const [loading, setLoading] = useState(true);
   const [sessionCodeInput, setSessionCodeInput] = useState('');
+  const [batchCodeInputs, setBatchCodeInputs] = useState<Record<string, string>>({});
   const [scanResult, setScanResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [scanning, setScanning] = useState(false);
 
@@ -133,6 +133,14 @@ export function StudentPortal({ demoMode = false }: { demoMode?: boolean }) {
   }, [location.pathname]);
 
   async function handleGpsScan(sessionId?: string, code?: string) {
+    const cleanCode = (code ?? (sessionId ? batchCodeInputs[sessionId] || '' : sessionCodeInput)).trim().toUpperCase();
+    if (!demoMode && !cleanCode) {
+      setScanResult({
+        ok: false,
+        message: "Enter today's 6-character classroom QR code shown by your instructor.",
+      });
+      return;
+    }
     setScanning(true);
     setScanResult(null);
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -149,7 +157,7 @@ export function StudentPortal({ demoMode = false }: { demoMode?: boolean }) {
               method: 'POST',
               body: JSON.stringify({
                 sessionId: sessionId || undefined,
-                sessionCode: code || sessionCodeInput || undefined,
+                sessionCode: cleanCode || undefined,
                 lat: pos.coords.latitude,
                 lng: pos.coords.longitude,
               }),
@@ -159,6 +167,10 @@ export function StudentPortal({ demoMode = false }: { demoMode?: boolean }) {
             ok: true,
             message: `Checked in to ${res.batchName} (${res.distanceMeters}m from campus).`,
           });
+          setSessionCodeInput('');
+          if (sessionId) {
+            setBatchCodeInputs((prev) => ({ ...prev, [sessionId]: '' }));
+          }
           await load();
         } catch (err) {
           setScanResult({
@@ -308,8 +320,8 @@ export function StudentPortal({ demoMode = false }: { demoMode?: boolean }) {
                   <div>
                     <span className="font-mono text-xs text-gray-500">{sess.batch_code}</span>
                     <h3 className="text-base font-semibold text-gray-900">{sess.batch_name}</h3>
-                    <p className="mt-0.5 font-mono text-xs text-gray-500">
-                      Session Code: {sess.session_code} | Radius: {sess.radius_m}m
+                    <p className="mt-0.5 text-xs text-gray-500">
+                      Date: {sess.date} | Campus radius: {sess.radius_m}m
                     </p>
                   </div>
                   {sess.my_status ? (
@@ -319,41 +331,56 @@ export function StudentPortal({ demoMode = false }: { demoMode?: boolean }) {
                   )}
                 </div>
 
-                <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-                  {demoMode ? (
-                    <>
-                      <Button
-                        size="sm"
-                        disabled={scanning}
-                        onClick={() => handleScan('inside_campus', sess.id)}
-                        className="flex-1"
-                      >
-                        <ScanLine className="h-3.5 w-3.5" />
-                        Simulate scan
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={scanning}
-                        onClick={() => handleScan('outside_campus', sess.id)}
-                        className="flex-1"
-                      >
-                        <MapPinOff className="h-3.5 w-3.5" />
-                        From outside campus
-                      </Button>
-                    </>
-                  ) : (
-                    <Button
-                      size="sm"
-                      disabled={scanning}
-                      onClick={() => handleGpsScan(sess.id)}
-                      className="flex-1"
-                    >
-                      <ScanLine className="h-3.5 w-3.5" />
-                      {scanning ? 'Verifying GPS...' : 'Check In with Campus GPS'}
-                    </Button>
-                  )}
-                </div>
+                {!sess.my_status && (
+                  <div className="mt-4 space-y-2">
+                    {demoMode ? (
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <Button
+                          size="sm"
+                          disabled={scanning}
+                          onClick={() => handleScan('inside_campus', sess.id)}
+                          className="flex-1"
+                        >
+                          <ScanLine className="h-3.5 w-3.5" />
+                          Simulate scan
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={scanning}
+                          onClick={() => handleScan('outside_campus', sess.id)}
+                          className="flex-1"
+                        >
+                          <MapPinOff className="h-3.5 w-3.5" />
+                          From outside campus
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <input
+                          value={batchCodeInputs[sess.id] || ''}
+                          onChange={(e) =>
+                            setBatchCodeInputs((prev) => ({
+                              ...prev,
+                              [sess.id]: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6),
+                            }))
+                          }
+                          placeholder="Enter today's 6-char QR code"
+                          maxLength={6}
+                          className="flex-1 rounded-md border border-gray-300 px-3 py-2 text-center font-mono text-sm uppercase tracking-widest focus:border-[var(--brand-primary)] focus:outline-none"
+                        />
+                        <Button
+                          size="sm"
+                          disabled={scanning || (batchCodeInputs[sess.id] || '').trim().length < 6}
+                          onClick={() => handleGpsScan(sess.id, batchCodeInputs[sess.id])}
+                        >
+                          <ScanLine className="h-3.5 w-3.5" />
+                          {scanning ? 'Verifying...' : 'Verify QR & GPS'}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </Card>
             ))}
           </div>

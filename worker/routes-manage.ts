@@ -94,6 +94,10 @@ export function registerManageRoutes(
     const db = c.env.DB;
     const today = todayISO();
     const month = currentMonthISO();
+    await db
+      .prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE status = 'active' AND date < ?`)
+      .bind(new Date().toISOString(), today)
+      .run();
     const dayName = new Date(today + 'T00:00:00Z').toLocaleDateString('en-US', {
       weekday: 'long',
       timeZone: 'UTC',
@@ -493,7 +497,12 @@ export function registerManageRoutes(
   // Attendance & Live QR
   app.get('/api/manage/attendance', async (c) => {
     const db = c.env.DB;
-    const date = c.req.query('date') || todayISO();
+    const today = todayISO();
+    await db
+      .prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE status = 'active' AND date < ?`)
+      .bind(new Date().toISOString(), today)
+      .run();
+    const date = c.req.query('date') || today;
     const batchId = c.req.query('batchId') || '';
 
     const batches = (
@@ -597,13 +606,22 @@ export function registerManageRoutes(
     const db = c.env.DB;
     const body = (await c.req.json().catch(() => ({}))) as { batchId?: string; date?: string };
     if (!body.batchId) return c.json({ error: 'batchId is required' }, 400);
-    const date = body.date || todayISO();
+    const today = todayISO();
+    const date = body.date || today;
+    if (date !== today) {
+      return c.json({ error: 'Live QR attendance can only be started for today.' }, 400);
+    }
+
+    await db
+      .prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE status = 'active' AND date < ?`)
+      .bind(new Date().toISOString(), today)
+      .run();
 
     const existing = await db
-      .prepare(`SELECT id FROM qr_sessions WHERE batch_id = ? AND date = ? AND status = 'active'`)
+      .prepare(`SELECT id, session_code FROM qr_sessions WHERE batch_id = ? AND date = ? AND status = 'active'`)
       .bind(body.batchId, date)
-      .first<{ id: string }>();
-    if (existing) return c.json({ sessionId: existing.id, alreadyActive: true });
+      .first<{ id: string; session_code: string }>();
+    if (existing) return c.json({ sessionId: existing.id, sessionCode: existing.session_code, alreadyActive: true });
 
     const settings = await db
       .prepare(`SELECT campus_lat, campus_lng, geofence_radius_m FROM institute_settings WHERE id = 1`)
@@ -629,6 +647,32 @@ export function registerManageRoutes(
       .run();
 
     return c.json({ sessionId: id, sessionCode: code }, 201);
+  });
+
+  app.post('/api/manage/attendance/qr/:sessionId/rotate', async (c) => {
+    const db = c.env.DB;
+    const sessionId = c.req.param('sessionId');
+    const today = todayISO();
+    await db
+      .prepare(`UPDATE qr_sessions SET status = 'closed', closed_at = ? WHERE status = 'active' AND date < ?`)
+      .bind(new Date().toISOString(), today)
+      .run();
+    const session = await db
+      .prepare(`SELECT id, session_code, date, status FROM qr_sessions WHERE id = ?`)
+      .bind(sessionId)
+      .first<{ id: string; session_code: string; date: string; status: string }>();
+    if (!session || session.status !== 'active' || session.date !== today) {
+      return c.json({ error: 'Active QR session for today not found' }, 404);
+    }
+    let nextCode = generateSessionCode();
+    if (nextCode === session.session_code) {
+      nextCode = generateSessionCode();
+    }
+    await db
+      .prepare(`UPDATE qr_sessions SET session_code = ?, started_at = ? WHERE id = ?`)
+      .bind(nextCode, new Date().toISOString(), session.id)
+      .run();
+    return c.json({ ok: true, sessionId: session.id, sessionCode: nextCode });
   });
 
   app.post('/api/manage/attendance/qr/:sessionId/simulate', async (c) => {

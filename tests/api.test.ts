@@ -477,31 +477,68 @@ describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Regi
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ batchId: 'b3' });
     expect(qrStart.status).toBe(201);
+    const sessionId = qrStart.body.sessionId as string;
     const sessionCode = qrStart.body.sessionCode as string;
+
+    // Student portal must NOT expose the secret session_code to students
+    const stuHomeWithQr = await request(app)
+      .get('/api/student/home')
+      .set('Authorization', `Bearer ${s1.studentToken}`);
+    expect(stuHomeWithQr.status).toBe(200);
+    expect(stuHomeWithQr.body.activeQrSessions.length).toBe(1);
+    expect(stuHomeWithQr.body.activeQrSessions[0].session_code).toBeUndefined();
+
+    // Past-date QR sessions are rejected
+    const pastQr = await request(app)
+      .post('/api/manage/attendance/qr/start')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ batchId: 'b2', date: '2020-01-01' });
+    expect(pastQr.status).toBe(400);
+
+    // Scanning by sessionId without sessionCode is blocked
+    const missingCodeScan = await request(app)
+      .post('/api/student/scan')
+      .set('Authorization', `Bearer ${s1.studentToken}`)
+      .send({ sessionId, lat: 14.7246, lng: 78.7323 });
+    expect(missingCodeScan.status).toBe(400);
+
+    // Rotate QR code -> old sessionCode must be rejected, new sessionCode accepted
+    const rotateRes = await request(app)
+      .post(`/api/manage/attendance/qr/${sessionId}/rotate`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(rotateRes.status).toBe(200);
+    const rotatedCode = rotateRes.body.sessionCode as string;
+    expect(rotatedCode).not.toBe(sessionCode);
+
+    const staleCodeScan = await request(app)
+      .post('/api/student/scan')
+      .set('Authorization', `Bearer ${s1.studentToken}`)
+      .send({ sessionId, sessionCode, lat: 14.7246, lng: 78.7323 });
+    expect(staleCodeScan.status).toBe(403);
 
     const simInside = await request(app)
       .post('/api/student/scan')
       .set('Authorization', `Bearer ${s1.studentToken}`)
-      .send({ sessionCode, mode: 'inside_campus' });
+      .send({ sessionCode: rotatedCode, mode: 'inside_campus' });
     expect(simInside.status).toBe(403);
 
     const noCoords = await request(app)
       .post('/api/student/scan')
       .set('Authorization', `Bearer ${s1.studentToken}`)
-      .send({ sessionCode });
+      .send({ sessionCode: rotatedCode });
     expect(noCoords.status).toBe(400);
 
     const farGps = await request(app)
       .post('/api/student/scan')
       .set('Authorization', `Bearer ${s1.studentToken}`)
-      .send({ sessionCode, lat: 14.9, lng: 78.9 });
+      .send({ sessionCode: rotatedCode, lat: 14.9, lng: 78.9 });
     expect(farGps.status).toBe(403);
     expect(farGps.body.rejected).toBe(true);
 
     const nearGps = await request(app)
       .post('/api/student/scan')
       .set('Authorization', `Bearer ${s1.studentToken}`)
-      .send({ sessionCode, lat: 14.7246, lng: 78.7323 });
+      .send({ sessionCode: rotatedCode, lat: 14.7246, lng: 78.7323 });
     expect(nearGps.status).toBe(200);
     expect(nearGps.body.accepted).toBe(true);
 

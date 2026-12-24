@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { QrCode, Users, CheckCircle2, XCircle, MapPin } from 'lucide-react';
+import { QrCode, Users, CheckCircle2, XCircle, MapPin, RefreshCw } from 'lucide-react';
 import { apiFetch, formatDateTime, localTodayISO } from '../../lib/api';
 import { Button, Card, PageHeader, StatusBadge } from '../../components/UI';
 
@@ -59,24 +59,61 @@ export function OwnerAttendance() {
   const [register, setRegister] = useState<RegisterRow[]>([]);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [autoRotate, setAutoRotate] = useState(false);
+  const [rotateCountdown, setRotateCountdown] = useState(60);
 
   async function load() {
-    const q = new URLSearchParams({ date });
-    if (batchFilter) q.set('batchId', batchFilter);
-    const res = await apiFetch<{
-      date: string;
-      batches: BatchSummary[];
-      activeSessions: ActiveSession[];
-      register: RegisterRow[];
-    }>(`/api/manage/attendance?${q.toString()}`);
-    setBatches(res.batches);
-    setActiveSessions(res.activeSessions);
-    setRegister(res.register);
+    try {
+      const q = new URLSearchParams({ date });
+      if (batchFilter) q.set('batchId', batchFilter);
+      const res = await apiFetch<{
+        date: string;
+        batches: BatchSummary[];
+        activeSessions: ActiveSession[];
+        register: RegisterRow[];
+      }>(`/api/manage/attendance?${q.toString()}`);
+      setBatches(res.batches);
+      setActiveSessions(res.activeSessions);
+      setRegister(res.register);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to load attendance.');
+    }
   }
 
   useEffect(() => {
     load();
   }, [date, batchFilter]);
+
+  useEffect(() => {
+    if (activeSessions.length === 0) return;
+    const poll = setInterval(() => {
+      load();
+    }, 15000);
+    return () => clearInterval(poll);
+  }, [activeSessions.length, date, batchFilter]);
+
+  useEffect(() => {
+    if (!autoRotate || activeSessions.length === 0) {
+      setRotateCountdown(60);
+      return;
+    }
+    const tick = setInterval(() => {
+      setRotateCountdown((prev) => {
+        if (prev <= 1) {
+          Promise.all(
+            activeSessions.map((s) =>
+              apiFetch(`/api/manage/attendance/qr/${s.id}/rotate`, { method: 'POST' })
+            )
+          )
+            .then(() => load())
+            .catch(() => {});
+          return 60;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(tick);
+  }, [autoRotate, activeSessions.map((s) => s.id).join(',')]);
 
   useEffect(() => {
     const startBatchId = searchParams.get('start');
@@ -118,6 +155,24 @@ export function OwnerAttendance() {
       );
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Unable to simulate scan.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRotateQr(sessionId: string) {
+    setBusy(true);
+    setFeedback('');
+    try {
+      const res = await apiFetch<{ sessionCode: string }>(
+        `/api/manage/attendance/qr/${sessionId}/rotate`,
+        { method: 'POST' }
+      );
+      await load();
+      setRotateCountdown(60);
+      setFeedback(`QR code changed to ${res.sessionCode}. Previous code is now invalid.`);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to rotate QR code.');
     } finally {
       setBusy(false);
     }
@@ -190,7 +245,28 @@ export function OwnerAttendance() {
 
       {/* Active Live QR Sessions */}
       {activeSessions.length > 0 && (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-gray-200 bg-white px-4 py-2.5 text-xs">
+            <span className="text-gray-600">
+              Each batch uses a fresh daily QR code. Change QR anytime to block screenshot sharing.
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-gray-800">
+              <input
+                type="checkbox"
+                checked={autoRotate}
+                onChange={(e) => {
+                  setAutoRotate(e.target.checked);
+                  setRotateCountdown(60);
+                }}
+                className="h-3.5 w-3.5 rounded border-gray-300"
+              />
+              <span>
+                Auto-change QR every 60s
+                {autoRotate ? ` (${rotateCountdown}s)` : ''}
+              </span>
+            </label>
+          </div>
+          <div className="grid gap-4 lg:grid-cols-2">
           {activeSessions.map((sess) => (
             <Card key={sess.id} className="border-[var(--brand-primary)]/40">
               <div className="flex flex-col gap-5 sm:flex-row">
@@ -202,6 +278,16 @@ export function OwnerAttendance() {
                   <span className="mt-2 font-mono text-xs font-semibold tracking-widest text-gray-900">
                     CODE: {sess.session_code}
                   </span>
+                  <span className="mt-0.5 text-[11px] text-gray-500">Valid for {sess.date}</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleRotateQr(sess.id)}
+                    className="mt-2 inline-flex items-center gap-1 rounded border border-gray-300 bg-white px-2.5 py-1 text-[11px] font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Change QR
+                  </button>
                 </div>
 
                 <div className="flex flex-1 flex-col justify-between">
@@ -263,6 +349,7 @@ export function OwnerAttendance() {
               </div>
             </Card>
           ))}
+          </div>
         </div>
       )}
 
@@ -286,7 +373,7 @@ export function OwnerAttendance() {
                 <Button
                   size="sm"
                   variant={isActive ? 'secondary' : 'outline'}
-                  disabled={busy || isActive}
+                  disabled={busy || isActive || date !== localTodayISO()}
                   onClick={() => handleStartQr(b.id)}
                 >
                   <QrCode className="h-3.5 w-3.5" />
