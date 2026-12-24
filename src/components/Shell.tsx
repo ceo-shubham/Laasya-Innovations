@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -107,6 +107,7 @@ export function AppShell({
   const [pendingRegs, setPendingRegs] = useState<PendingLiveRegNotice[]>([]);
   const [seenNotifIds, setSeenNotifIds] = useState<string[]>(() => readSeenNotifIds(user.id));
   const [openedNewIds, setOpenedNewIds] = useState<string[]>([]);
+  const notifContainerRef = useRef<HTMLDivElement | null>(null);
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -178,6 +179,7 @@ export function AppShell({
   useEffect(() => {
     if (isStaff && location.pathname === '/manage/live-registrations' && pendingRegs.length > 0) {
       markNotifIdsSeen(pendingRegs.map((r) => `reg:${r.id}`));
+      setOpenedNewIds([]);
     }
   }, [isStaff, location.pathname, pendingRegs]);
 
@@ -187,8 +189,20 @@ export function AppShell({
     ...studentOtps.map((o) => `otp:${o.id}`),
   ];
   const unseenNotifCount = allNotifIds.filter((id) => !seenSet.has(id)).length;
-  const totalNotifCount = allNotifIds.length;
   const openedNewSet = new Set(openedNewIds);
+
+  const visibleRegs = pendingRegs.filter(
+    (r) => !seenSet.has(`reg:${r.id}`) || openedNewSet.has(`reg:${r.id}`)
+  );
+  const visibleOtps = studentOtps.filter(
+    (o) => !seenSet.has(`otp:${o.id}`) || openedNewSet.has(`otp:${o.id}`)
+  );
+  const visibleNotifCount = visibleRegs.length + visibleOtps.length;
+
+  function closeNotifPopover() {
+    setNotifOpen(false);
+    setOpenedNewIds([]);
+  }
 
   function handleToggleNotifBell() {
     if (!notifOpen) {
@@ -197,9 +211,29 @@ export function AppShell({
       markNotifIdsSeen(allNotifIds);
       setNotifOpen(true);
     } else {
-      setNotifOpen(false);
+      closeNotifPopover();
     }
   }
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      if (notifContainerRef.current && !notifContainerRef.current.contains(e.target as Node)) {
+        closeNotifPopover();
+      }
+    }
+    function onDocKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        closeNotifPopover();
+      }
+    }
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+  }, [notifOpen]);
 
   const ownerGroups: Array<{ group: string; items: NavItem[] }> = [
     {
@@ -500,7 +534,7 @@ export function AppShell({
 
             <div className="flex shrink-0 items-center gap-2.5">
               {isStaff && (
-                <div className="relative">
+                <div className="relative" ref={notifContainerRef}>
                   <button
                     type="button"
                     aria-label="Admin Notifications"
@@ -519,28 +553,28 @@ export function AppShell({
                     <div className="absolute right-0 z-50 mt-2 w-80 rounded-lg border border-gray-200 bg-white p-3 shadow-lg">
                       <div className="flex items-center justify-between border-b border-gray-100 pb-2">
                         <span className="text-xs font-semibold text-gray-900">
-                          Admin Notifications{totalNotifCount > 0 ? ` (${totalNotifCount})` : ''}
+                          Admin Notifications{visibleNotifCount > 0 ? ` (${visibleNotifCount})` : ''}
                         </span>
                         <button
                           type="button"
-                          onClick={() => setNotifOpen(false)}
+                          onClick={closeNotifPopover}
                           className="text-gray-400 hover:text-gray-700"
                         >
                           <X className="h-3.5 w-3.5" />
                         </button>
                       </div>
                       <div className="mt-2 max-h-72 space-y-2.5 overflow-y-auto">
-                        {pendingRegs.length > 0 && (
+                        {visibleRegs.length > 0 && (
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between">
                               <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-                                Pending Live Registrations ({pendingRegs.length})
+                                New Live Registrations ({visibleRegs.length})
                               </span>
                               <button
                                 type="button"
                                 onClick={() => {
                                   markNotifIdsSeen(allNotifIds);
-                                  setNotifOpen(false);
+                                  closeNotifPopover();
                                   navigate('/manage/live-registrations');
                                 }}
                                 className="text-[11px] font-medium text-[var(--brand-primary)] hover:underline"
@@ -548,73 +582,59 @@ export function AppShell({
                                 Review all
                               </button>
                             </div>
-                            {pendingRegs.slice(0, 5).map((r) => {
-                              const isNew = openedNewSet.has(`reg:${r.id}`);
-                              return (
-                                <button
-                                  key={r.id}
-                                  type="button"
-                                  onClick={() => {
-                                    markNotifIdsSeen([`reg:${r.id}`]);
-                                    setNotifOpen(false);
-                                    navigate('/manage/live-registrations');
-                                  }}
-                                  className={`w-full rounded-md border p-2.5 text-left text-xs transition ${
-                                    isNew
-                                      ? 'border-blue-200 bg-blue-50 hover:bg-blue-100'
-                                      : 'border-gray-200 bg-gray-50 hover:bg-gray-100'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="font-semibold text-gray-900">{r.name}</span>
-                                    <span className="font-mono text-[11px] text-blue-900">{r.phone}</span>
-                                  </div>
-                                  <p className="mt-0.5 truncate text-[11px] text-gray-600">
-                                    {r.courses.length > 0 ? r.courses.join(', ') : 'New registration'} ·{' '}
-                                    {formatDateTime(r.createdAt)}
-                                  </p>
-                                </button>
-                              );
-                            })}
+                            {visibleRegs.slice(0, 5).map((r) => (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => {
+                                  markNotifIdsSeen([`reg:${r.id}`]);
+                                  closeNotifPopover();
+                                  navigate('/manage/live-registrations');
+                                }}
+                                className="w-full rounded-md border border-blue-200 bg-blue-50 p-2.5 text-left text-xs transition hover:bg-blue-100"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-gray-900">{r.name}</span>
+                                  <span className="font-mono text-[11px] text-blue-900">{r.phone}</span>
+                                </div>
+                                <p className="mt-0.5 truncate text-[11px] text-gray-600">
+                                  {r.courses.length > 0 ? r.courses.join(', ') : 'New registration'} ·{' '}
+                                  {formatDateTime(r.createdAt)}
+                                </p>
+                              </button>
+                            ))}
                           </div>
                         )}
 
-                        {studentOtps.length > 0 && (
+                        {visibleOtps.length > 0 && (
                           <div className="space-y-1.5">
                             <span className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-                              Student Forgot Password OTPs ({studentOtps.length})
+                              Student Forgot Password OTPs ({visibleOtps.length})
                             </span>
-                            {studentOtps.map((o) => {
-                              const isNew = openedNewSet.has(`otp:${o.id}`);
-                              return (
-                                <div
-                                  key={o.id}
-                                  className={`rounded-md border p-2.5 text-xs ${
-                                    isNew
-                                      ? 'border-amber-200 bg-amber-50'
-                                      : 'border-gray-200 bg-gray-50'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between">
-                                    <span className="font-semibold text-gray-900">{o.studentName}</span>
-                                    <span className="font-mono font-bold tracking-wider text-amber-900">
-                                      OTP: {o.otpCode}
-                                    </span>
-                                  </div>
-                                  <p className="mt-0.5 text-gray-700">Mobile: {o.mobile}</p>
-                                  <p className="mt-0.5 text-[11px] text-gray-500">
-                                    {o.email ? `Also emailed to ${o.email}` : 'No email linked (Admin OTP)'} ·{' '}
-                                    {formatDateTime(o.createdAt)}
-                                  </p>
+                            {visibleOtps.map((o) => (
+                              <div
+                                key={o.id}
+                                className="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-xs"
+                              >
+                                <div className="flex items-center justify-between">
+                                  <span className="font-semibold text-gray-900">{o.studentName}</span>
+                                  <span className="font-mono font-bold tracking-wider text-amber-900">
+                                    OTP: {o.otpCode}
+                                  </span>
                                 </div>
-                              );
-                            })}
+                                <p className="mt-0.5 text-gray-700">Mobile: {o.mobile}</p>
+                                <p className="mt-0.5 text-[11px] text-gray-500">
+                                  {o.email ? `Also emailed to ${o.email}` : 'No email linked (Admin OTP)'} ·{' '}
+                                  {formatDateTime(o.createdAt)}
+                                </p>
+                              </div>
+                            ))}
                           </div>
                         )}
 
-                        {studentOtps.length === 0 && pendingRegs.length === 0 && (
+                        {visibleNotifCount === 0 && (
                           <p className="py-4 text-center text-xs text-gray-500">
-                            No pending notifications right now.
+                            No new notifications right now.
                           </p>
                         )}
                       </div>
