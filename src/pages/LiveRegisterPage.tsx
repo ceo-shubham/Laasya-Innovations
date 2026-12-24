@@ -336,16 +336,12 @@ export function LiveRegisterPage() {
                 </div>
               </div>
 
-              {batches.length > 0 && (
+              {batches.length > 0 && selectedCourses.length > 0 && (
                 <div>
                   <label className="block text-xs font-medium text-gray-700">
                     2. Select Your Batch &amp; Timing
                   </label>
-                  {selectedCourses.length === 0 ? (
-                    <p className="mt-2 rounded-md border border-dashed border-gray-300 bg-gray-50 px-3 py-3 text-xs text-gray-500">
-                      First select your enrolled course(s) above to view and choose matching batch timings.
-                    </p>
-                  ) : matchingBatches.length === 0 ? (
+                  {matchingBatches.length === 0 ? (
                     <div className="mt-2 space-y-2">
                       <p className="text-xs text-gray-500">
                         No dedicated batch matches that selection — choose your batch below:
