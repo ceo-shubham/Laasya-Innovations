@@ -718,5 +718,29 @@ describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Regi
       .set('Authorization', `Bearer ${parentFirstLogin.body.token}`);
     expect(allowedParent.status).toBe(200);
     expect(allowedParent.body.selectedChild.name).toBe('Kiranmai Devi');
+
+    // Admin batch & timing edits reflect immediately in /api/public/institute courses & batches
+    const newBatch = await request(app)
+      .post('/api/manage/batches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        code: 'LI-JAV',
+        name: 'Core Java Evening',
+        courses: ['Java'],
+        days: 'Mon - Fri',
+        startTime: '18:00',
+        endTime: '19:30',
+        room: 'Lab 2',
+        monthlyFee: 3500,
+        capacity: 20,
+      });
+    expect(newBatch.status).toBe(201);
+    const pubAfterBatch = await request(app).get('/api/public/institute');
+    expect(pubAfterBatch.body.courses).toContain('Java');
+    expect(
+      pubAfterBatch.body.batches.some(
+        (b: { code: string; start_time: string }) => b.code === 'LI-JAV' && b.start_time === '18:00'
+      )
+    ).toBe(true);
   });
 });

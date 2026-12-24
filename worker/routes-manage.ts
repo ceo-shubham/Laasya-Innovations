@@ -699,6 +699,7 @@ export function registerManageRoutes(
         Number(body.capacity) || 24
       )
       .run();
+    triggerB2AutoSync(c.env.DB, c.env, (p) => c.executionCtx.waitUntil(p));
     return c.json({ id }, 201);
   });
 
@@ -725,11 +726,13 @@ export function registerManageRoutes(
         c.req.param('id')
       )
       .run();
+    triggerB2AutoSync(c.env.DB, c.env, (p) => c.executionCtx.waitUntil(p));
     return c.json({ ok: true });
   });
 
   app.delete('/api/manage/batches/:id', async (c) => {
     await c.env.DB.prepare(`DELETE FROM batches WHERE id = ?`).bind(c.req.param('id')).run();
+    triggerB2AutoSync(c.env.DB, c.env, (p) => c.executionCtx.waitUntil(p));
     return c.json({ ok: true });
   });
 

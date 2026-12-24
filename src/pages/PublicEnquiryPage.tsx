@@ -19,6 +19,7 @@ interface PublicBatch {
 export function PublicEnquiryPage() {
   const [institute, setInstitute] = useState<InstituteSettings | null>(null);
   const [batches, setBatches] = useState<PublicBatch[]>([]);
+  const [availableCourses, setAvailableCourses] = useState<string[]>([...COURSES_LIST]);
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
@@ -32,10 +33,17 @@ export function PublicEnquiryPage() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    apiFetch<{ institute: InstituteSettings; batches: PublicBatch[] }>('/api/public/institute')
+    apiFetch<{ institute: InstituteSettings; courses?: string[]; batches: PublicBatch[] }>('/api/public/institute')
       .then((res) => {
         setInstitute(res.institute);
         setBatches(res.batches);
+        if (Array.isArray(res.courses) && res.courses.length > 0) {
+          setAvailableCourses(res.courses);
+        }
+        if (res.batches?.length > 0) {
+          const first = res.batches[0];
+          setPreferredTiming(`${first.name} (${first.days} | ${first.start_time} - ${first.end_time})`);
+        }
       })
       .catch(() => {});
   }, []);
@@ -168,7 +176,7 @@ export function PublicEnquiryPage() {
                   Select Courses of Interest *
                 </label>
                 <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {COURSES_LIST.map((course) => {
+                  {availableCourses.map((course) => {
                     const active = selectedCourses.includes(course);
                     return (
                       <button
@@ -196,11 +204,24 @@ export function PublicEnquiryPage() {
                     onChange={(e) => setPreferredTiming(e.target.value)}
                     className="mt-1 w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm"
                   >
-                    <option>Morning (9:00 AM - 10:30 AM)</option>
-                    <option>Late Morning (10:45 AM - 12:15 PM)</option>
-                    <option>Afternoon (2:00 PM - 3:30 PM)</option>
-                    <option>Evening (4:00 PM - 5:30 PM)</option>
-                    <option>Late Evening (5:45 PM - 7:00 PM)</option>
+                    {batches.length > 0 ? (
+                      batches.map((b) => {
+                        const label = `${b.name} (${b.days} | ${b.start_time} - ${b.end_time})`;
+                        return (
+                          <option key={b.id} value={label}>
+                            {label}
+                          </option>
+                        );
+                      })
+                    ) : (
+                      <>
+                        <option>Morning (9:00 AM - 10:30 AM)</option>
+                        <option>Late Morning (10:45 AM - 12:15 PM)</option>
+                        <option>Afternoon (2:00 PM - 3:30 PM)</option>
+                        <option>Evening (4:00 PM - 5:30 PM)</option>
+                        <option>Late Evening (5:45 PM - 7:00 PM)</option>
+                      </>
+                    )}
                   </select>
                 </div>
                 <div>

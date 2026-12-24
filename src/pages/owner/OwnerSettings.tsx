@@ -1,7 +1,41 @@
 import React, { useEffect, useState } from 'react';
-import { Save, MessageSquare, CheckCircle2, Mail, Send, HardDrive, KeyRound } from 'lucide-react';
-import { apiFetch, applyBrandTheme, formatDateTime, type InstituteSettings } from '../../lib/api';
-import { Button, Card, PageHeader, StatusBadge } from '../../components/UI';
+import {
+  Save,
+  MessageSquare,
+  CheckCircle2,
+  Mail,
+  Send,
+  HardDrive,
+  KeyRound,
+  Layers,
+  Plus,
+  Pencil,
+  Trash2,
+} from 'lucide-react';
+import {
+  apiFetch,
+  applyBrandTheme,
+  COURSES_LIST,
+  formatDateTime,
+  formatINR,
+  type InstituteSettings,
+} from '../../lib/api';
+import { Button, Card, Modal, PageHeader, StatusBadge } from '../../components/UI';
+
+interface SettingsBatch {
+  id: string;
+  code: string;
+  name: string;
+  courses: string[];
+  teacher_id: string | null;
+  days: string;
+  start_time: string;
+  end_time: string;
+  room: string;
+  monthly_fee: number;
+  capacity: number;
+  status: string;
+}
 
 const RESTRAINED_COLORS = [
   { name: 'Classic Navy', hex: '#1E3A5F' },
@@ -42,10 +76,137 @@ export function OwnerSettings({
   const [passMsg, setPassMsg] = useState('');
   const [passErr, setPassErr] = useState('');
 
+  // Batches & Timings editor inside Settings
+  const [batches, setBatches] = useState<SettingsBatch[]>([]);
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [editingBatch, setEditingBatch] = useState<SettingsBatch | null>(null);
+  const [bCode, setBCode] = useState('');
+  const [bName, setBName] = useState('');
+  const [bCourses, setBCourses] = useState<string[]>(['Python']);
+  const [customCourse, setCustomCourse] = useState('');
+  const [bDays, setBDays] = useState('Mon - Sat');
+  const [bStart, setBStart] = useState('09:00');
+  const [bEnd, setBEnd] = useState('10:30');
+  const [bRoom, setBRoom] = useState('Lab 1');
+  const [bFee, setBFee] = useState('3000');
+  const [bCapacity, setBCapacity] = useState('24');
+  const [bStatus, setBStatus] = useState('Active');
+  const [batchMsg, setBatchMsg] = useState('');
+  const [batchErr, setBatchErr] = useState('');
+
   async function load() {
-    const res = await apiFetch<{ settings: InstituteSettings; emailLogs: EmailLog[] }>('/api/manage/settings');
+    const [res, batchRes] = await Promise.all([
+      apiFetch<{ settings: InstituteSettings; emailLogs: EmailLog[] }>('/api/manage/settings'),
+      apiFetch<{ batches: SettingsBatch[] }>('/api/manage/batches'),
+    ]);
     setSettings(res.settings);
     setEmailLogs(res.emailLogs || []);
+    setBatches(batchRes.batches || []);
+  }
+
+  function openNewBatchModal() {
+    setEditingBatch(null);
+    setBatchErr('');
+    setBCode(`LI-B${batches.length + 1}`);
+    setBName('');
+    setBCourses(['Python']);
+    setCustomCourse('');
+    setBDays('Mon - Sat');
+    setBStart('09:00');
+    setBEnd('10:30');
+    setBRoom('Lab 1');
+    setBFee('3500');
+    setBCapacity('24');
+    setBStatus('Active');
+    setBatchModalOpen(true);
+  }
+
+  function openEditBatchModal(b: SettingsBatch) {
+    setEditingBatch(b);
+    setBatchErr('');
+    setBCode(b.code);
+    setBName(b.name);
+    setBCourses(b.courses || []);
+    setCustomCourse('');
+    setBDays(b.days);
+    setBStart(b.start_time);
+    setBEnd(b.end_time);
+    setBRoom(b.room);
+    setBFee(String(b.monthly_fee));
+    setBCapacity(String(b.capacity));
+    setBStatus(b.status || 'Active');
+    setBatchModalOpen(true);
+  }
+
+  function toggleBatchCourse(course: string) {
+    setBCourses((prev) =>
+      prev.includes(course) ? prev.filter((c) => c !== course) : [...prev, course]
+    );
+  }
+
+  function addCustomCourse() {
+    const trimmed = customCourse.trim();
+    if (!trimmed) return;
+    if (!bCourses.includes(trimmed)) {
+      setBCourses((prev) => [...prev, trimmed]);
+    }
+    setCustomCourse('');
+  }
+
+  async function handleSaveBatch(e: React.FormEvent) {
+    e.preventDefault();
+    setBatchErr('');
+    setBatchMsg('');
+    if (bCourses.length === 0) {
+      setBatchErr('Select or add at least one course for this batch.');
+      return;
+    }
+    const payload = {
+      code: bCode,
+      name: bName,
+      courses: bCourses,
+      teacherId: 't1',
+      days: bDays,
+      startTime: bStart,
+      endTime: bEnd,
+      room: bRoom,
+      monthlyFee: Number(bFee),
+      capacity: Number(bCapacity),
+      status: bStatus,
+    };
+    try {
+      if (editingBatch) {
+        await apiFetch(`/api/manage/batches/${editingBatch.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setBatchMsg(`Updated batch ${bCode} (${bDays} | ${bStart} - ${bEnd}).`);
+      } else {
+        await apiFetch('/api/manage/batches', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setBatchMsg(`Created batch ${bCode} (${bDays} | ${bStart} - ${bEnd}).`);
+      }
+      setBatchModalOpen(false);
+      await load();
+      await onBrandingUpdated();
+    } catch (err) {
+      setBatchErr(err instanceof Error ? err.message : 'Failed to save batch');
+    }
+  }
+
+  async function handleDeleteBatch(b: SettingsBatch) {
+    setBatchMsg('');
+    setBatchErr('');
+    try {
+      await apiFetch(`/api/manage/batches/${b.id}`, { method: 'DELETE' });
+      setBatchMsg(`Removed batch ${b.code} — ${b.name}.`);
+      await load();
+      await onBrandingUpdated();
+    } catch (err) {
+      setBatchErr(err instanceof Error ? err.message : 'Failed to delete batch');
+    }
   }
 
   useEffect(() => {
@@ -158,6 +319,7 @@ export function OwnerSettings({
   }
 
   return (
+    <div className="space-y-6">
     <form onSubmit={handleSave} className="space-y-6">
       <PageHeader
         title="Institute Settings"
@@ -486,7 +648,224 @@ export function OwnerSettings({
           </div>
         )}
       </Card>
+
+      {/* Batches, Courses & Timings Management */}
+      <Card className="space-y-4">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900">
+              <Layers className="h-4 w-4 text-gray-500" />
+              Batches, Courses &amp; Timings
+            </h2>
+            <p className="mt-0.5 text-xs text-gray-500">
+              Edit batch timings, days, rooms, fees, or courses here. Changes update Live Registration and Enquiry forms immediately.
+            </p>
+          </div>
+          <Button type="button" size="sm" onClick={openNewBatchModal}>
+            <Plus className="h-3.5 w-3.5" />
+            Add Batch
+          </Button>
+        </div>
+
+        {batchMsg && (
+          <div className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+            {batchMsg}
+          </div>
+        )}
+        {batchErr && !batchModalOpen && (
+          <div className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            {batchErr}
+          </div>
+        )}
+
+        <div className="divide-y divide-gray-100 rounded-md border border-gray-200">
+          {batches.map((b) => (
+            <div
+              key={b.id}
+              className="flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs font-semibold text-gray-500">{b.code}</span>
+                  <span className="text-sm font-medium text-gray-900">{b.name}</span>
+                  <StatusBadge status={b.status} />
+                </div>
+                <p className="text-xs text-gray-600">
+                  {b.days} | {b.start_time} - {b.end_time} · {b.room} · {formatINR(b.monthly_fee)}/mo · Courses:{' '}
+                  {b.courses.join(', ')}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button type="button" size="sm" variant="outline" onClick={() => openEditBatchModal(b)}>
+                  <Pencil className="h-3.5 w-3.5" />
+                  Edit
+                </Button>
+                <Button type="button" size="sm" variant="danger" onClick={() => handleDeleteBatch(b)}>
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Card>
     </form>
+
+    <Modal
+      open={batchModalOpen}
+      onClose={() => setBatchModalOpen(false)}
+      title={editingBatch ? `Edit Batch — ${editingBatch.code}` : 'Add Batch & Timing'}
+      subtitle="Updates appear immediately in Live Registration and Admissions Enquiry."
+    >
+      <form onSubmit={handleSaveBatch} className="space-y-4">
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Batch Code *</label>
+            <input
+              required
+              value={bCode}
+              onChange={(e) => setBCode(e.target.value)}
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Status</label>
+            <select
+              value={bStatus}
+              onChange={(e) => setBStatus(e.target.value)}
+              className="mt-1 w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm"
+            >
+              <option value="Active">Active</option>
+              <option value="Inactive">Inactive</option>
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-gray-700">Batch Name *</label>
+          <input
+            required
+            value={bName}
+            onChange={(e) => setBName(e.target.value)}
+            placeholder="e.g. Python Morning Batch"
+            className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+          />
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-gray-700">Courses Covered *</label>
+          <div className="mt-1.5 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+            {Array.from(new Set([...COURSES_LIST, ...bCourses])).map((c) => {
+              const selected = bCourses.includes(c);
+              return (
+                <button
+                  type="button"
+                  key={c}
+                  onClick={() => toggleBatchCourse(c)}
+                  className={`rounded border px-2 py-1.5 text-xs font-medium ${
+                    selected
+                      ? 'border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] text-[var(--brand-primary)]'
+                      : 'border-gray-200 text-gray-600'
+                  }`}
+                >
+                  {c}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-2 flex gap-2">
+            <input
+              value={customCourse}
+              onChange={(e) => setCustomCourse(e.target.value)}
+              placeholder="Add custom course (e.g. Java)"
+              className="flex-1 rounded-md border border-gray-300 px-3 py-1.5 text-xs"
+            />
+            <Button type="button" size="sm" variant="outline" onClick={addCustomCourse}>
+              Add Course
+            </Button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Days *</label>
+            <input
+              required
+              value={bDays}
+              onChange={(e) => setBDays(e.target.value)}
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Start Time *</label>
+            <input
+              type="time"
+              required
+              value={bStart}
+              onChange={(e) => setBStart(e.target.value)}
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-700">End Time *</label>
+            <input
+              type="time"
+              required
+              value={bEnd}
+              onChange={(e) => setBEnd(e.target.value)}
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Room / Lab</label>
+            <input
+              value={bRoom}
+              onChange={(e) => setBRoom(e.target.value)}
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Fee (INR)</label>
+            <input
+              type="number"
+              min={0}
+              required
+              value={bFee}
+              onChange={(e) => setBFee(e.target.value)}
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Capacity</label>
+            <input
+              type="number"
+              min={1}
+              required
+              value={bCapacity}
+              onChange={(e) => setBCapacity(e.target.value)}
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+        </div>
+
+        {batchErr && (
+          <p className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            {batchErr}
+          </p>
+        )}
+
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" onClick={() => setBatchModalOpen(false)}>
+            Cancel
+          </Button>
+          <Button type="submit">{editingBatch ? 'Save Batch' : 'Create Batch'}</Button>
+        </div>
+      </form>
+    </Modal>
+    </div>
   );
 }
 

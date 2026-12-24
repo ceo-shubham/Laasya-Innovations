@@ -90,17 +90,22 @@ export function createAuthRouter(db: DatabaseSync): Router {
       teacher_name: string | null;
     }>;
 
+    const parsedBatches = batches.map((b) => ({
+      ...b,
+      courses: JSON.parse(b.courses_json) as string[],
+    }));
+    const dynamicCourses = Array.from(
+      new Set([...parsedBatches.flatMap((b) => b.courses), ...COURSES])
+    );
+
     res.json({
       institute: settings,
       demoMode: isDemoModeEnabled(),
       liveRegistration: getLiveRegistrationState(
         settings as { live_registration_enabled?: number | null; live_registration_expires_at?: string | null }
       ),
-      courses: COURSES,
-      batches: batches.map((b) => ({
-        ...b,
-        courses: JSON.parse(b.courses_json),
-      })),
+      courses: dynamicCourses,
+      batches: parsedBatches,
     });
   });
 

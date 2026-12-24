@@ -26,6 +26,7 @@ export function LiveRegisterPage() {
   const [institute, setInstitute] = useState<InstituteSettings | null>(null);
   const [liveReg, setLiveReg] = useState<LiveRegistrationState | null>(null);
   const [batches, setBatches] = useState<PublicBatch[]>([]);
+  const [availableCourses, setAvailableCourses] = useState<string[]>([...COURSES_LIST]);
   const [loading, setLoading] = useState(true);
 
   const [name, setName] = useState('');
@@ -47,12 +48,16 @@ export function LiveRegisterPage() {
     apiFetch<{
       institute: InstituteSettings;
       liveRegistration: LiveRegistrationState;
+      courses?: string[];
       batches: PublicBatch[];
     }>('/api/public/institute')
       .then((res) => {
         setInstitute(res.institute);
         setLiveReg(res.liveRegistration);
         setBatches(res.batches || []);
+        if (Array.isArray(res.courses) && res.courses.length > 0) {
+          setAvailableCourses(res.courses);
+        }
       })
       .catch(() => {})
       .finally(() => setLoading(false));
@@ -65,10 +70,22 @@ export function LiveRegisterPage() {
   }
 
   function toggleCourse(course: string) {
-    setSelectedCourses((prev) =>
-      prev.includes(course) ? prev.filter((c) => c !== course) : [...prev, course]
-    );
+    setSelectedCourses((prev) => {
+      const next = prev.includes(course) ? prev.filter((c) => c !== course) : [...prev, course];
+      setSelectedBatchIds((prevBatches) =>
+        prevBatches.filter((bid) => {
+          const b = batches.find((x) => x.id === bid);
+          return b ? b.courses.some((c) => next.includes(c)) : false;
+        })
+      );
+      return next;
+    });
   }
+
+  const matchingBatches =
+    selectedCourses.length > 0
+      ? batches.filter((b) => b.courses.some((c) => selectedCourses.includes(c)))
+      : [];
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -294,44 +311,12 @@ export function LiveRegisterPage() {
                 </div>
               </div>
 
-              {batches.length > 0 && (
-                <div>
-                  <label className="block text-xs font-medium text-gray-700">
-                    Select Your Current Batch(es)
-                  </label>
-                  <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                    {batches.map((b) => {
-                      const active = selectedBatchIds.includes(b.id);
-                      return (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => toggleBatch(b.id)}
-                          className={`rounded-md border px-3 py-2 text-left text-xs transition ${
-                            active
-                              ? 'border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] text-gray-900'
-                              : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
-                          }`}
-                        >
-                          <p className="font-semibold">
-                            {b.code} — {b.name}
-                          </p>
-                          <p className="mt-0.5 text-[11px] text-gray-500">
-                            {b.days} | {b.start_time} - {b.end_time}
-                          </p>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
               <div>
                 <label className="block text-xs font-medium text-gray-700">
-                  Courses You Are Enrolled In
+                  1. Courses You Are Currently Enrolled In <span className="text-red-600">*</span>
                 </label>
                 <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {COURSES_LIST.map((course) => {
+                  {availableCourses.map((course) => {
                     const active = selectedCourses.includes(course);
                     return (
                       <button
@@ -350,6 +335,74 @@ export function LiveRegisterPage() {
                   })}
                 </div>
               </div>
+
+              {batches.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-gray-700">
+                    2. Select Your Batch &amp; Timing
+                  </label>
+                  {selectedCourses.length === 0 ? (
+                    <p className="mt-2 rounded-md border border-dashed border-gray-300 bg-gray-50 px-3 py-3 text-xs text-gray-500">
+                      First select your enrolled course(s) above to view and choose matching batch timings.
+                    </p>
+                  ) : matchingBatches.length === 0 ? (
+                    <div className="mt-2 space-y-2">
+                      <p className="text-xs text-gray-500">
+                        No dedicated batch matches that selection — choose your batch below:
+                      </p>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {batches.map((b) => {
+                          const active = selectedBatchIds.includes(b.id);
+                          return (
+                            <button
+                              key={b.id}
+                              type="button"
+                              onClick={() => toggleBatch(b.id)}
+                              className={`rounded-md border px-3 py-2 text-left text-xs transition ${
+                                active
+                                  ? 'border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] text-gray-900'
+                                  : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                              }`}
+                            >
+                              <p className="font-semibold">
+                                {b.code} — {b.name}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-gray-500">
+                                {b.days} | {b.start_time} - {b.end_time}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                      {matchingBatches.map((b) => {
+                        const active = selectedBatchIds.includes(b.id);
+                        return (
+                          <button
+                            key={b.id}
+                            type="button"
+                            onClick={() => toggleBatch(b.id)}
+                            className={`rounded-md border px-3 py-2 text-left text-xs transition ${
+                              active
+                                ? 'border-[var(--brand-primary)] bg-[var(--brand-primary-soft)] text-gray-900'
+                                : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                            }`}
+                          >
+                            <p className="font-semibold">
+                              {b.code} — {b.name}
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-gray-500">
+                              {b.days} | {b.start_time} - {b.end_time} · {b.courses.join(', ')}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-medium text-gray-700">Address / Area</label>

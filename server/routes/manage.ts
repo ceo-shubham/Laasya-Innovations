@@ -681,6 +681,7 @@ export function createManageRouter(db: DatabaseSync): Router {
       Number(monthlyFee) || 3000,
       Number(capacity) || 24
     );
+    triggerB2AutoSync(db);
     res.status(201).json({ id });
   });
 
@@ -705,11 +706,13 @@ export function createManageRouter(db: DatabaseSync): Router {
       status || 'Active',
       req.params.id
     );
+    triggerB2AutoSync(db);
     res.json({ ok: true });
   });
 
   router.delete('/batches/:id', (req, res) => {
     db.prepare(`DELETE FROM batches WHERE id = ?`).run(req.params.id);
+    triggerB2AutoSync(db);
     res.json({ ok: true });
   });
 
