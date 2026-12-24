@@ -307,6 +307,7 @@ function AppRoutes() {
                   element={<OwnerLiveRegistrations onRefreshCounts={() => refreshCounts(user.role)} />}
                 />
                 <Route path="/manage/attendance" element={<OwnerAttendance />} />
+                <Route path="/manage/attendance/manual" element={<OwnerAttendance initialTab="manual" />} />
                 <Route path="/manage/batches" element={<OwnerBatches />} />
                 <Route path="/manage/students" element={<OwnerStudents />} />
                 <Route

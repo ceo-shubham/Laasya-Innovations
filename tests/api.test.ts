@@ -542,6 +542,25 @@ describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Regi
     expect(nearGps.status).toBe(200);
     expect(nearGps.body.accepted).toBe(true);
 
+    // Course-separated manual attendance & bulk mark
+    const attView = await request(app)
+      .get('/api/manage/attendance')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(attView.status).toBe(200);
+    expect(attView.body.courses).toContain('Python');
+    expect(attView.body.register[0].courses).toContain('Python');
+
+    const bulkAtt = await request(app)
+      .post('/api/manage/attendance/manual/bulk')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        date: attView.body.date,
+        status: 'late',
+        entries: [{ batchId: 'b3', studentId: s1.studentId }],
+      });
+    expect(bulkAtt.status).toBe(200);
+    expect(bulkAtt.body.updatedCount).toBe(1);
+
     // File proxy authorization & path traversal
     const origKey = process.env.B2_KEY_ID;
     const origApp = process.env.B2_APPLICATION_KEY;

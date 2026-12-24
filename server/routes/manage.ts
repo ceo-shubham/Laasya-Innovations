@@ -496,9 +496,9 @@ export function createManageRouter(db: DatabaseSync): Router {
     const date = (req.query.date as string) || today;
     const batchId = (req.query.batchId as string) || '';
 
-    const batches = db
+    const batchesRaw = db
       .prepare(
-        `SELECT b.id, b.code, b.name, b.start_time, b.end_time, b.room, t.name as teacher_name,
+        `SELECT b.id, b.code, b.name, b.courses_json, b.start_time, b.end_time, b.room, t.name as teacher_name,
                 (SELECT COUNT(*) FROM student_batches sb WHERE sb.batch_id = b.id) as enrolled_count
          FROM batches b
          LEFT JOIN teachers t ON t.id = b.teacher_id
@@ -506,6 +506,11 @@ export function createManageRouter(db: DatabaseSync): Router {
          ORDER BY b.start_time ASC`
       )
       .all() as Array<Record<string, unknown>>;
+    const batches = batchesRaw.map((b) => ({
+      ...b,
+      courses: JSON.parse(String(b.courses_json || '[]')) as string[],
+    }));
+    const courses = Array.from(new Set(batches.flatMap((b) => b.courses)));
 
     const activeSessionsRaw = db
       .prepare(
@@ -551,7 +556,8 @@ export function createManageRouter(db: DatabaseSync): Router {
     );
 
     const registerQuery = batchId
-      ? `SELECT sb.batch_id, b.name as batch_name, s.id as student_id, s.roll_no, s.name as student_name, s.parent_phone,
+      ? `SELECT sb.batch_id, b.code as batch_code, b.name as batch_name, b.courses_json,
+                s.id as student_id, s.roll_no, s.name as student_name, s.parent_phone,
                 ar.status, ar.source, ar.distance_m, ar.marked_at
          FROM student_batches sb
          JOIN students s ON s.id = sb.student_id
@@ -559,7 +565,8 @@ export function createManageRouter(db: DatabaseSync): Router {
          LEFT JOIN attendance_records ar ON ar.student_id = s.id AND ar.batch_id = sb.batch_id AND ar.date = ?
          WHERE sb.batch_id = ?
          ORDER BY s.roll_no ASC`
-      : `SELECT sb.batch_id, b.name as batch_name, s.id as student_id, s.roll_no, s.name as student_name, s.parent_phone,
+      : `SELECT sb.batch_id, b.code as batch_code, b.name as batch_name, b.courses_json,
+                s.id as student_id, s.roll_no, s.name as student_name, s.parent_phone,
                 ar.status, ar.source, ar.distance_m, ar.marked_at
          FROM student_batches sb
          JOIN students s ON s.id = sb.student_id
@@ -567,11 +574,15 @@ export function createManageRouter(db: DatabaseSync): Router {
          LEFT JOIN attendance_records ar ON ar.student_id = s.id AND ar.batch_id = sb.batch_id AND ar.date = ?
          ORDER BY b.start_time ASC, s.roll_no ASC`;
 
-    const register = batchId
-      ? db.prepare(registerQuery).all(date, batchId)
-      : db.prepare(registerQuery).all(date);
+    const registerRaw = (
+      batchId ? db.prepare(registerQuery).all(date, batchId) : db.prepare(registerQuery).all(date)
+    ) as Array<Record<string, unknown>>;
+    const register = registerRaw.map((r) => ({
+      ...r,
+      courses: JSON.parse(String(r.courses_json || '[]')) as string[],
+    }));
 
-    res.json({ date, batches, activeSessions, register });
+    res.json({ date, batches, courses, activeSessions, register });
   });
 
   router.post('/attendance/qr/start', (req, res) => {
@@ -719,7 +730,49 @@ export function createManageRouter(db: DatabaseSync): Router {
          VALUES (?, ?, ?, ?, ?, 'manual', NULL, NULL, ?)`
       ).run(uid('att'), batchId, studentId, date, status, now);
     }
+    triggerB2AutoSync(db);
     res.json({ ok: true });
+  });
+
+  router.post('/attendance/manual/bulk', (req, res) => {
+    const { date, status, entries } = (req.body ?? {}) as {
+      date?: string;
+      status?: string;
+      entries?: Array<{ batchId?: string; studentId?: string }>;
+    };
+    if (!date || !status || !['present', 'absent', 'late'].includes(status) || !Array.isArray(entries) || entries.length === 0) {
+      res.status(400).json({ error: 'date, valid status, and at least one student entry are required' });
+      return;
+    }
+    const now = new Date().toISOString();
+    let updatedCount = 0;
+    for (const entry of entries) {
+      const batchId = String(entry.batchId || '');
+      const studentId = String(entry.studentId || '');
+      if (!batchId || !studentId) continue;
+      const enrolled = db
+        .prepare(`SELECT 1 FROM student_batches WHERE batch_id = ? AND student_id = ?`)
+        .get(batchId, studentId);
+      if (!enrolled) continue;
+      const existing = db
+        .prepare(`SELECT id FROM attendance_records WHERE batch_id = ? AND student_id = ? AND date = ?`)
+        .get(batchId, studentId, date) as { id: string } | undefined;
+      if (existing) {
+        db.prepare(`UPDATE attendance_records SET status = ?, source = 'manual', marked_at = ? WHERE id = ?`).run(
+          status,
+          now,
+          existing.id
+        );
+      } else {
+        db.prepare(
+          `INSERT INTO attendance_records (id, batch_id, student_id, date, status, source, qr_session_id, distance_m, marked_at)
+           VALUES (?, ?, ?, ?, ?, 'manual', NULL, NULL, ?)`
+        ).run(uid('att'), batchId, studentId, date, status, now);
+      }
+      updatedCount += 1;
+    }
+    triggerB2AutoSync(db);
+    res.json({ ok: true, updatedCount });
   });
 
   // 3. Batches

@@ -16,6 +16,7 @@ import {
   TrendingUp,
   CalendarOff,
   Settings,
+  CheckSquare,
   Menu,
   X,
   LogOut,
@@ -245,7 +246,8 @@ export function AppShell({
           icon: UserCheck,
           badge: pendingRegs.length || pendingLiveRegCount,
         },
-        { to: '/manage/attendance', label: 'Attendance', icon: QrCode },
+        { to: '/manage/attendance', label: 'Attendance', icon: QrCode, end: true },
+        { to: '/manage/attendance/manual', label: 'Manual Attendance', icon: CheckSquare },
         { to: '/manage/fees', label: 'Fees', icon: IndianRupee, badge: pendingFeeCount },
         { to: '/manage/enquiries', label: 'Enquiries', icon: UserPlus },
       ],
@@ -304,7 +306,7 @@ export function AppShell({
   const mobileBottomItems: NavItem[] = isStaff
     ? [
         { to: '/manage', label: 'Dashboard', icon: LayoutDashboard, end: true },
-        { to: '/manage/attendance', label: 'Attendance', icon: QrCode },
+        { to: '/manage/attendance', label: 'Attendance', icon: QrCode, end: true },
         { to: '/manage/fees', label: 'Fees', icon: IndianRupee, badge: pendingFeeCount },
         { to: '/manage/students', label: 'Students', icon: Users },
       ]
