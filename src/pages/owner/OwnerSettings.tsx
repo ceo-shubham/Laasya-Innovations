@@ -21,7 +21,13 @@ interface EmailLog {
   created_at: string;
 }
 
-export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => Promise<void> }) {
+export function OwnerSettings({
+  onBrandingUpdated,
+  onAuthUpdated,
+}: {
+  onBrandingUpdated: () => Promise<void>;
+  onAuthUpdated?: () => Promise<void>;
+}) {
   const [settings, setSettings] = useState<InstituteSettings | null>(null);
   const [emailLogs, setEmailLogs] = useState<EmailLog[]>([]);
   const [resendKeyInput, setResendKeyInput] = useState('');
@@ -29,6 +35,8 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
   const [saveError, setSaveError] = useState('');
   const [testEmailMsg, setTestEmailMsg] = useState('');
   const [b2Msg, setB2Msg] = useState('');
+  const [oldAdminId, setOldAdminId] = useState('');
+  const [newAdminId, setNewAdminId] = useState('');
   const [curAdminPass, setCurAdminPass] = useState('');
   const [newAdminPass, setNewAdminPass] = useState('');
   const [passMsg, setPassMsg] = useState('');
@@ -120,20 +128,28 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
   async function handleChangeAdminPassword() {
     setPassMsg('');
     setPassErr('');
-    if (!curAdminPass || newAdminPass.length < 6) {
-      setPassErr('Enter your current password and a new password of at least 6 characters.');
+    if (!oldAdminId.trim() || !curAdminPass || newAdminPass.length < 6) {
+      setPassErr('Enter your current Login ID, current password, and a new password (min 6 chars).');
       return;
     }
     try {
       const res = await apiFetch<{ message: string }>('/api/manage/change-password', {
         method: 'POST',
-        body: JSON.stringify({ currentPassword: curAdminPass, newPassword: newAdminPass }),
+        body: JSON.stringify({
+          oldLoginId: oldAdminId.trim(),
+          newLoginId: newAdminId.trim() || oldAdminId.trim(),
+          currentPassword: curAdminPass,
+          newPassword: newAdminPass,
+        }),
       });
       setPassMsg(res.message);
+      setOldAdminId('');
+      setNewAdminId('');
       setCurAdminPass('');
       setNewAdminPass('');
+      await onAuthUpdated?.();
     } catch (err) {
-      setPassErr(err instanceof Error ? err.message : 'Failed to update password');
+      setPassErr(err instanceof Error ? err.message : 'Failed to update credentials');
     }
   }
 
@@ -405,20 +421,29 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
         )}
       </Card>
 
-      {/* Admin Security: Update Password */}
+      {/* Admin Security: Update Login ID & Password */}
       <Card className="space-y-4">
         <div>
           <h2 className="flex items-center gap-2 text-sm font-semibold text-gray-900">
             <KeyRound className="h-4 w-4 text-gray-500" />
-            Admin Login Password
+            Admin Login ID &amp; Password
           </h2>
           <p className="mt-0.5 text-xs text-gray-500">
-            Update the Admin password from the initial temporary password before sharing the portal with students.
+            Verify your current Login ID and password to update your Admin Login ID and password before sharing the portal.
           </p>
         </div>
-        <div className="grid gap-3 sm:grid-cols-3">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div>
-            <label className="block text-xs font-medium text-gray-700">Current Password</label>
+            <label className="block text-xs font-medium text-gray-700">Current Login ID *</label>
+            <input
+              value={oldAdminId}
+              onChange={(e) => setOldAdminId(e.target.value)}
+              placeholder="e.g. Admin"
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Current Password *</label>
             <input
               type="password"
               value={curAdminPass}
@@ -427,7 +452,16 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-gray-700">New Password (min 6 chars)</label>
+            <label className="block text-xs font-medium text-gray-700">New Login ID (Optional)</label>
+            <input
+              value={newAdminId}
+              onChange={(e) => setNewAdminId(e.target.value)}
+              placeholder="Keep current if blank"
+              className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-700">New Password (min 6 chars) *</label>
             <input
               type="password"
               value={newAdminPass}
@@ -435,11 +469,11 @@ export function OwnerSettings({ onBrandingUpdated }: { onBrandingUpdated: () => 
               className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm"
             />
           </div>
-          <div className="flex items-end">
-            <Button type="button" size="sm" onClick={handleChangeAdminPassword}>
-              Update Admin Password
-            </Button>
-          </div>
+        </div>
+        <div>
+          <Button type="button" size="sm" onClick={handleChangeAdminPassword}>
+            Update Admin ID &amp; Password
+          </Button>
         </div>
         {passMsg && (
           <div className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">

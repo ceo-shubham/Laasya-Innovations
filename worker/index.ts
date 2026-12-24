@@ -30,6 +30,7 @@ import {
   safeEqualString,
   sendResendEmail,
   sessionCookieHeader,
+  triggerB2AutoSync,
   type Env,
   type SessionUser,
 } from './helpers';
@@ -244,6 +245,7 @@ app.post('/api/public/live-register', async (c) => {
     )
     .run();
 
+  triggerB2AutoSync(db, c.env, (p) => c.executionCtx.waitUntil(p));
   return c.json(
     {
       id,

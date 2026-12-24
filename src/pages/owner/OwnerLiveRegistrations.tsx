@@ -130,12 +130,13 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
         rollNo: string;
         loginId: string;
         tempPassword: string;
+        parentLoginId: string;
       }>(`/api/manage/live-registrations/${reg.id}/approve`, {
         method: 'POST',
         body: JSON.stringify({ batchIds: getBatchSelection(reg) }),
       });
       setFeedback(
-        `Approved ${reg.name} (${res.rollNo}). Student portal is active — Login ID: ${res.loginId}, Initial Password: ${res.tempPassword} (last 4 digits of mobile). They will be prompted to set a new password on first login.`
+        `Approved ${reg.name} (${res.rollNo}). Student ID: ${res.loginId} | Parent ID: ${res.parentLoginId} | Temp Password (both): ${res.tempPassword}. First login prompts for a new personal password.`
       );
       await load();
       onRefreshCounts?.();
@@ -331,11 +332,13 @@ export function OwnerLiveRegistrations({ onRefreshCounts }: { onRefreshCounts?: 
 
                     <div className="grid gap-x-6 gap-y-1 text-xs text-gray-700 sm:grid-cols-2">
                       <p>
-                        <span className="text-gray-500">Student Mobile (Login ID):</span>{' '}
-                        <span className="font-mono font-semibold">{reg.phone}</span>
+                        <span className="text-gray-500">Student ID:</span>{' '}
+                        <span className="font-mono font-semibold">{reg.phone}</span> ·{' '}
+                        <span className="text-gray-500">Parent ID:</span>{' '}
+                        <span className="font-mono font-semibold">P{reg.phone}</span>
                       </p>
                       <p>
-                        <span className="text-gray-500">Initial Password:</span>{' '}
+                        <span className="text-gray-500">Initial Password (both):</span>{' '}
                         <span className="font-mono">{reg.phone.slice(-4)}</span> (last 4 digits)
                       </p>
                       <p>

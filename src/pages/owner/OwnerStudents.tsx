@@ -10,6 +10,7 @@ interface StudentRow {
   phone: string;
   email: string;
   loginId: string;
+  parentLoginId?: string;
   mustChangePassword: boolean;
   activeOtp: {
     otpCode: string;
@@ -49,14 +50,15 @@ export function OwnerStudents() {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
-  const [initialPassword, setInitialPassword] = useState('laasya123');
+  const [initialPassword, setInitialPassword] = useState('');
   const [parentName, setParentName] = useState('');
   const [parentPhone, setParentPhone] = useState('');
   const [selectedBatches, setSelectedBatches] = useState<string[]>([]);
   const [generateInvoice, setGenerateInvoice] = useState(true);
 
   // Reset Password modal fields
-  const [tempPassword, setTempPassword] = useState('Temp@1234');
+  const [resetAccountTarget, setResetAccountTarget] = useState<'student' | 'parent'>('student');
+  const [tempPassword, setTempPassword] = useState('');
   const [requireChange, setRequireChange] = useState(true);
 
   async function load() {
@@ -93,7 +95,7 @@ export function OwnerStudents() {
     setName('');
     setPhone('');
     setEmail('');
-    setInitialPassword('laasya123');
+    setInitialPassword('');
     setParentName('');
     setParentPhone('');
     setSelectedBatches(batches[0] ? [batches[0].id] : []);
@@ -133,7 +135,12 @@ export function OwnerStudents() {
         });
         setFeedback(`Updated student ${name} (${email ? `Email: ${email}` : 'No email'}).`);
       } else {
-        const res = await apiFetch<{ rollNo: string; loginId: string }>('/api/manage/students', {
+        const res = await apiFetch<{
+          rollNo: string;
+          loginId: string;
+          tempPassword?: string;
+          parentLoginId?: string;
+        }>('/api/manage/students', {
           method: 'POST',
           body: JSON.stringify({
             name,
@@ -147,7 +154,7 @@ export function OwnerStudents() {
           }),
         });
         setFeedback(
-          `Created ${name} (${res.rollNo}). Login ID: ${res.loginId}. Student must create a new password on first login.`
+          `Created ${name} (${res.rollNo}). Student ID: ${res.loginId} | Parent ID: ${res.parentLoginId || `P${res.loginId}`} | Temp Password: ${res.tempPassword || res.loginId.slice(-4)} (first login prompts password change).`
         );
       }
       setModalOpen(false);
@@ -162,16 +169,16 @@ export function OwnerStudents() {
     if (!resetTarget) return;
     setFormError('');
     try {
-      const res = await apiFetch<{ loginId: string; tempPassword: string }>(
+      const res = await apiFetch<{ loginId: string; tempPassword: string; target?: string }>(
         `/api/manage/students/${resetTarget.id}/reset-password`,
         {
           method: 'POST',
-          body: JSON.stringify({ tempPassword, requireChange }),
+          body: JSON.stringify({ target: resetAccountTarget, tempPassword, requireChange }),
         }
       );
       setFeedback(
-        `Password reset for ${resetTarget.name} (ID: ${res.loginId}). Temporary password: ${res.tempPassword}. ${
-          requireChange ? 'Student can set a new password on next login.' : ''
+        `Password reset for ${resetAccountTarget === 'parent' ? 'Parent' : 'Student'} (${res.loginId}). Temporary password: ${res.tempPassword}. ${
+          requireChange ? 'Account must set a new password on next login.' : ''
         }`
       );
       setResetTarget(null);
@@ -244,7 +251,13 @@ export function OwnerStudents() {
 
                 <div className="grid gap-1 text-xs text-gray-600 sm:grid-cols-2">
                   <p>
-                    Login ID (Mobile): <span className="font-mono font-semibold text-gray-900">{s.loginId}</span>
+                    Student ID: <span className="font-mono font-semibold text-gray-900">{s.loginId}</span>
+                  </p>
+                  <p>
+                    Parent ID:{' '}
+                    <span className="font-mono font-semibold text-gray-900">
+                      {s.parentLoginId || `P${s.loginId}`}
+                    </span>
                   </p>
                   <p>
                     Email:{' '}
@@ -310,7 +323,9 @@ export function OwnerStudents() {
                     variant="outline"
                     onClick={() => {
                       setResetTarget(s);
-                      setTempPassword('Temp@1234');
+                      setResetAccountTarget('student');
+                      const digits = s.loginId.replace(/\D/g, '');
+                      setTempPassword(digits.length >= 4 ? digits.slice(-4) : '1234');
                       setRequireChange(true);
                     }}
                   >
@@ -374,13 +389,12 @@ export function OwnerStudents() {
             {!editingStudent && (
               <div>
                 <label className="block text-xs font-medium text-gray-700">
-                  Assign Initial Password *
+                  Initial Password (Optional)
                 </label>
                 <input
-                  required
-                  minLength={4}
                   value={initialPassword}
                   onChange={(e) => setInitialPassword(e.target.value)}
+                  placeholder="Auto: last 4 digits of mobile"
                   className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -453,14 +467,31 @@ export function OwnerStudents() {
         </form>
       </Modal>
 
-      {/* Admin Reset Student Password Modal */}
+      {/* Admin Reset Student / Parent Password Modal */}
       <Modal
         open={Boolean(resetTarget)}
         onClose={() => setResetTarget(null)}
-        title="Reset Student Password"
-        subtitle={resetTarget ? `${resetTarget.name} (Login ID: ${resetTarget.loginId})` : ''}
+        title="Reset Portal Password"
+        subtitle={
+          resetTarget
+            ? `${resetTarget.name} (Student: ${resetTarget.loginId} | Parent: ${resetTarget.parentLoginId || `P${resetTarget.loginId}`})`
+            : ''
+        }
       >
         <form onSubmit={handleResetPassword} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-gray-700">Account to Reset</label>
+            <select
+              value={resetAccountTarget}
+              onChange={(e) => setResetAccountTarget(e.target.value as 'student' | 'parent')}
+              className="mt-1 w-full rounded-md border border-gray-300 bg-white px-3 py-2 text-sm"
+            >
+              <option value="student">Student Account ({resetTarget?.loginId})</option>
+              <option value="parent">
+                Parent Account ({resetTarget?.parentLoginId || `P${resetTarget?.loginId}`})
+              </option>
+            </select>
+          </div>
           <div>
             <label className="block text-xs font-medium text-gray-700">Temporary Password</label>
             <input

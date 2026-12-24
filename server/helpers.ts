@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Request, Response, NextFunction } from 'express';
+import { uploadToB2, type B2Config } from '../shared/b2.js';
 
 export interface SessionUser {
   id: string;
@@ -516,4 +517,67 @@ export function buildStudentProgressReport(db: DatabaseSync, studentId: string, 
       `${student.name} maintains steady academic engagement across enrolled modules at Laasya Innovations.`,
     remarkUpdatedAt: remarkRow?.updated_at ?? null,
   };
+}
+
+export function buildSafeSnapshot(db: DatabaseSync): Record<string, unknown> {
+  const settingsRaw = db.prepare(`SELECT * FROM institute_settings WHERE id = 1`).get() as
+    | Record<string, unknown>
+    | undefined;
+  const safeSettings = settingsRaw ? { ...settingsRaw, resend_api_key: '' } : null;
+  const usersSafe = db
+    .prepare(
+      `SELECT id, login_id, email, must_change_password, role, name, phone, linked_student_id FROM users`
+    )
+    .all();
+  return {
+    exportedAt: new Date().toISOString(),
+    institute_settings: safeSettings,
+    users_directory: usersSafe,
+    batches: db.prepare(`SELECT * FROM batches`).all(),
+    students: db.prepare(`SELECT * FROM students`).all(),
+    student_batches: db.prepare(`SELECT * FROM student_batches`).all(),
+    parent_children: db.prepare(`SELECT * FROM parent_children`).all(),
+    live_registrations: db.prepare(`SELECT * FROM live_registrations`).all(),
+    attendance_records: db.prepare(`SELECT * FROM attendance_records`).all(),
+    fee_invoices: db.prepare(`SELECT * FROM fee_invoices`).all(),
+    fee_audit_logs: db.prepare(`SELECT * FROM fee_audit_logs`).all(),
+    tests: db.prepare(`SELECT * FROM tests`).all(),
+    test_marks: db.prepare(`SELECT * FROM test_marks`).all(),
+    homework: db.prepare(`SELECT * FROM homework`).all(),
+    homework_submissions: db.prepare(`SELECT * FROM homework_submissions`).all(),
+    study_notes: db.prepare(`SELECT * FROM study_notes`).all(),
+    notices: db.prepare(`SELECT * FROM notices`).all(),
+    timetable_slots: db.prepare(`SELECT * FROM timetable_slots`).all(),
+    enquiries: db.prepare(`SELECT * FROM enquiries`).all(),
+    holidays: db.prepare(`SELECT * FROM holidays`).all(),
+    report_remarks: db.prepare(`SELECT * FROM report_remarks`).all(),
+  };
+}
+
+export function getEnvB2Config(): B2Config | null {
+  const keyId = process.env.B2_KEY_ID || '';
+  const applicationKey = process.env.B2_APPLICATION_KEY || '';
+  if (!keyId || !applicationKey) return null;
+  return {
+    keyId,
+    applicationKey,
+    bucketName: process.env.B2_BUCKET_NAME || 'laasya-innovations-storage',
+    bucketId: process.env.B2_BUCKET_ID,
+  };
+}
+
+export async function uploadSnapshotToB2(
+  db: DatabaseSync,
+  cfg: B2Config,
+  fileName = 'backups/latest_snapshot.json'
+): Promise<{ fileId: string; fileName: string; contentLength: number }> {
+  const snapshot = buildSafeSnapshot(db);
+  const bytes = new TextEncoder().encode(JSON.stringify(snapshot, null, 2));
+  return uploadToB2(cfg, { fileName, contentType: 'application/json', bytes });
+}
+
+export function triggerB2AutoSync(db: DatabaseSync): void {
+  const cfg = getEnvB2Config();
+  if (!cfg) return;
+  void uploadSnapshotToB2(db, cfg, 'backups/latest_snapshot.json').catch(() => {});
 }

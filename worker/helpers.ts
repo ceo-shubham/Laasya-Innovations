@@ -1,5 +1,5 @@
 import { computeGrade, uid } from './db';
-import type { B2Config } from '../shared/b2';
+import { uploadToB2, type B2Config } from '../shared/b2';
 
 export interface Env {
   DB: D1Database;
@@ -549,4 +549,64 @@ export async function buildStudentProgressReport(db: D1Database, studentId: stri
       `${student.name} maintains steady academic engagement across enrolled modules at Laasya Innovations.`,
     remarkUpdatedAt: remarkRow?.updated_at ?? null,
   };
+}
+
+export async function buildSafeSnapshot(db: D1Database): Promise<Record<string, unknown>> {
+  const settingsRaw = await db.prepare(`SELECT * FROM institute_settings WHERE id = 1`).first<Record<string, unknown>>();
+  const safeSettings = settingsRaw ? { ...settingsRaw, resend_api_key: '' } : null;
+  const usersSafe = (
+    await db
+      .prepare(`SELECT id, login_id, email, must_change_password, role, name, phone, linked_student_id FROM users`)
+      .all()
+  ).results;
+  return {
+    exportedAt: new Date().toISOString(),
+    institute_settings: safeSettings,
+    users_directory: usersSafe,
+    batches: (await db.prepare(`SELECT * FROM batches`).all()).results,
+    students: (await db.prepare(`SELECT * FROM students`).all()).results,
+    student_batches: (await db.prepare(`SELECT * FROM student_batches`).all()).results,
+    parent_children: (await db.prepare(`SELECT * FROM parent_children`).all()).results,
+    live_registrations: (await db.prepare(`SELECT * FROM live_registrations`).all()).results,
+    attendance_records: (await db.prepare(`SELECT * FROM attendance_records`).all()).results,
+    fee_invoices: (await db.prepare(`SELECT * FROM fee_invoices`).all()).results,
+    fee_audit_logs: (await db.prepare(`SELECT * FROM fee_audit_logs`).all()).results,
+    tests: (await db.prepare(`SELECT * FROM tests`).all()).results,
+    test_marks: (await db.prepare(`SELECT * FROM test_marks`).all()).results,
+    homework: (await db.prepare(`SELECT * FROM homework`).all()).results,
+    homework_submissions: (await db.prepare(`SELECT * FROM homework_submissions`).all()).results,
+    study_notes: (await db.prepare(`SELECT * FROM study_notes`).all()).results,
+    notices: (await db.prepare(`SELECT * FROM notices`).all()).results,
+    timetable_slots: (await db.prepare(`SELECT * FROM timetable_slots`).all()).results,
+    enquiries: (await db.prepare(`SELECT * FROM enquiries`).all()).results,
+    holidays: (await db.prepare(`SELECT * FROM holidays`).all()).results,
+    report_remarks: (await db.prepare(`SELECT * FROM report_remarks`).all()).results,
+  };
+}
+
+export async function uploadSnapshotToB2(
+  db: D1Database,
+  cfg: B2Config,
+  fileName = 'backups/latest_snapshot.json'
+): Promise<{ fileId: string; fileName: string; contentLength: number }> {
+  const snapshot = await buildSafeSnapshot(db);
+  const bytes = new TextEncoder().encode(JSON.stringify(snapshot, null, 2));
+  return uploadToB2(cfg, { fileName, contentType: 'application/json', bytes });
+}
+
+export function triggerB2AutoSync(
+  db: D1Database,
+  env: Env,
+  waitUntil?: (promise: Promise<unknown>) => void
+): void {
+  const cfg = getB2Config(env);
+  if (!cfg) return;
+  const task = uploadSnapshotToB2(db, cfg, 'backups/latest_snapshot.json').catch(() => {});
+  if (waitUntil) {
+    try {
+      waitUntil(task);
+    } catch {
+      // ignore outside worker request context
+    }
+  }
 }

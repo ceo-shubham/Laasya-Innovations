@@ -226,7 +226,8 @@ export function LoginPage({
             </div>
           </div>
           <p className="mt-1 text-xs text-gray-500">
-            Enter your Login ID (Student mobile number or <span className="font-mono">Admin</span>).
+            Enter your Login ID (Student mobile, Parent ID <span className="font-mono">P</span> + mobile, or{' '}
+            <span className="font-mono">Admin</span>).
           </p>
 
           <form onSubmit={handleSubmit} className="mt-5 space-y-4">
@@ -236,7 +237,7 @@ export function LoginPage({
                 required
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="Admin or 10-digit mobile number"
+                placeholder="9876543210, P9876543210, or Admin"
                 className="mt-1 w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-[var(--brand-primary)] focus:outline-none"
               />
             </div>

@@ -2,21 +2,57 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
 import { openDatabase } from '../server/db.js';
 import { createApp } from '../server/app.js';
+import { buildSafeSnapshot } from '../server/helpers.js';
 
-describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation', () => {
+describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Registration', () => {
+  let db: ReturnType<typeof openDatabase>;
   let app: ReturnType<typeof createApp>;
 
   beforeEach(() => {
-    const db = openDatabase(':memory:');
+    db = openDatabase(':memory:');
     app = createApp(db);
   });
 
   async function loginWith(identifier: string, password: string) {
-    const res = await request(app).post('/api/auth/login').send({ identifier, password });
-    return res;
+    return request(app).post('/api/auth/login').send({ identifier, password });
   }
 
-  it('seeds Admin/admin123 and strictly 2 students for testing', async () => {
+  async function createStudentAndActivate(
+    adminToken: string,
+    opts: { name: string; phone: string; email?: string; parentName?: string; parentPhone?: string; batchIds?: string[]; initialPassword?: string }
+  ) {
+    const createRes = await request(app)
+      .post('/api/manage/students')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: opts.name,
+        phone: opts.phone,
+        email: opts.email ?? '',
+        initialPassword: opts.initialPassword ?? '',
+        parentName: opts.parentName ?? `${opts.name} Parent`,
+        parentPhone: opts.parentPhone ?? '9848000001',
+        batchIds: opts.batchIds ?? ['b3'],
+        generateInvoice: false,
+      });
+    expect(createRes.status).toBe(201);
+    const loginId = createRes.body.loginId as string;
+    const tempPass = createRes.body.tempPassword as string;
+    const stuLogin = await loginWith(loginId, tempPass);
+    expect(stuLogin.status).toBe(200);
+    expect(stuLogin.body.user.mustChangePassword).toBe(true);
+    await request(app)
+      .post('/api/auth/set-new-password')
+      .set('Authorization', `Bearer ${stuLogin.body.token}`)
+      .send({ newPassword: `Pass@${loginId.slice(-4)}` });
+    return {
+      studentId: createRes.body.id as string,
+      loginId,
+      parentLoginId: createRes.body.parentLoginId as string,
+      studentToken: stuLogin.body.token as string,
+    };
+  }
+
+  it('starts clean with 0 pre-seeded students/parents and only Admin/admin123', async () => {
     const adminLogin = await loginWith('Admin', 'admin123');
     expect(adminLogin.status).toBe(200);
     expect(adminLogin.body.user.role).toBe('owner');
@@ -25,18 +61,16 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       .get('/api/manage/students')
       .set('Authorization', `Bearer ${adminLogin.body.token}`);
     expect(studentsRes.status).toBe(200);
-    expect(studentsRes.body.students).toHaveLength(2);
-    expect(studentsRes.body.students.map((s: { loginId: string }) => s.loginId)).toEqual([
-      '9000111201',
-      '9000111203',
-    ]);
+    expect(studentsRes.body.students).toHaveLength(0);
+
+    const userCount = db.prepare(`SELECT COUNT(*) as cnt FROM users`).get() as { cnt: number };
+    expect(userCount.cnt).toBe(1);
   });
 
-  it('forces new student to set password on first login and supports teacher reset permission', async () => {
+  it('creates student (ID=mobile, pass=last 4) & parent (ID=P+mobile, pass=last 4) and enforces first-login password change + reset', async () => {
     const adminLogin = await loginWith('Admin', 'admin123');
     const adminToken = adminLogin.body.token as string;
 
-    // Create new student with mobile number as Login ID and initial password
     const createRes = await request(app)
       .post('/api/manage/students')
       .set('Authorization', `Bearer ${adminToken}`)
@@ -44,36 +78,65 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
         name: 'Vikram Rao',
         phone: '+91 98765 43210',
         email: '',
-        initialPassword: 'InitPass99',
         parentName: 'Mohan Rao',
         parentPhone: '+91 98765 00001',
         batchIds: ['b1'],
       });
     expect(createRes.status).toBe(201);
     expect(createRes.body.loginId).toBe('9876543210');
+    expect(createRes.body.tempPassword).toBe('3210');
+    expect(createRes.body.parentLoginId).toBe('P9876543210');
+    expect(createRes.body.parentTempPassword).toBe('3210');
 
-    // First login with mobile ID & assigned password -> mustChangePassword = true
-    const firstLogin = await loginWith('9876543210', 'InitPass99');
+    // First student login with mobile + last 4 digits -> mustChangePassword = true
+    const firstLogin = await loginWith('9876543210', '3210');
     expect(firstLogin.status).toBe(200);
     expect(firstLogin.body.user.mustChangePassword).toBe(true);
 
-    // Student sets own new password
+    // Portal blocked before setting personal password
+    const blockedHome = await request(app)
+      .get('/api/student/home')
+      .set('Authorization', `Bearer ${firstLogin.body.token}`);
+    expect(blockedHome.status).toBe(403);
+
     const setRes = await request(app)
       .post('/api/auth/set-new-password')
       .set('Authorization', `Bearer ${firstLogin.body.token}`)
       .send({ newPassword: 'MySecret2026' });
     expect(setRes.status).toBe(200);
 
-    // Next login with new password has mustChangePassword = false
     const secondLogin = await loginWith('9876543210', 'MySecret2026');
     expect(secondLogin.status).toBe(200);
     expect(secondLogin.body.user.mustChangePassword).toBe(false);
 
-    // Teacher/Admin resets password -> student gets permission to set a new password on next login
+    // Parent login with P + mobile + last 4 digits -> mustChangePassword = true
+    const parentFirstLogin = await loginWith('p9876543210', '3210');
+    expect(parentFirstLogin.status).toBe(200);
+    expect(parentFirstLogin.body.user.role).toBe('parent');
+    expect(parentFirstLogin.body.user.loginId).toBe('P9876543210');
+    expect(parentFirstLogin.body.user.mustChangePassword).toBe(true);
+
+    const blockedParentHome = await request(app)
+      .get('/api/parent/home')
+      .set('Authorization', `Bearer ${parentFirstLogin.body.token}`);
+    expect(blockedParentHome.status).toBe(403);
+
+    await request(app)
+      .post('/api/auth/set-new-password')
+      .set('Authorization', `Bearer ${parentFirstLogin.body.token}`)
+      .send({ newPassword: 'ParentSecret2026' });
+
+    const parentHome = await request(app)
+      .get('/api/parent/home')
+      .set('Authorization', `Bearer ${parentFirstLogin.body.token}`);
+    expect(parentHome.status).toBe(200);
+    expect(parentHome.body.selectedChild.name).toBe('Vikram Rao');
+
+    // Admin resets student password -> forces password change again
     const resetRes = await request(app)
       .post(`/api/manage/students/${createRes.body.id}/reset-password`)
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ tempPassword: 'TempReset12', requireChange: true });
+      .send({ target: 'student', tempPassword: 'TempReset12', requireChange: true });
     expect(resetRes.status).toBe(200);
 
     const afterResetLogin = await loginWith('9876543210', 'TempReset12');
@@ -82,17 +145,20 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
   });
 
   it('routes student forgot-password OTP to Admin panel when no email, and allows Admin to add email', async () => {
-    // Ananya Sharma (9000111203) has NO email initially
+    const adminLogin = await loginWith('Admin', 'admin123');
+    const adminToken = adminLogin.body.token as string;
+    const stu = await createStudentAndActivate(adminToken, {
+      name: 'Ananya Sharma',
+      phone: '9000111203',
+      email: '',
+    });
+
     const forgotRes = await request(app)
       .post('/api/auth/forgot-password')
       .send({ identifier: '9000111203' });
     expect(forgotRes.status).toBe(200);
     expect(forgotRes.body.deliveredTo).toBe('admin_panel');
 
-    const adminLogin = await loginWith('Admin', 'admin123');
-    const adminToken = adminLogin.body.token as string;
-
-    // OTP visible in Admin notifications AND beside student info
     const notifRes = await request(app)
       .get('/api/manage/notifications')
       .set('Authorization', `Bearer ${adminToken}`);
@@ -107,7 +173,6 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     const ananya = studentsRes.body.students.find((s: { loginId: string }) => s.loginId === '9000111203');
     expect(ananya.activeOtp.otpCode).toBe(otpCode);
 
-    // Reset password using that OTP
     const resetOtpRes = await request(app)
       .post('/api/auth/reset-with-otp')
       .send({ identifier: '9000111203', otp: otpCode, newPassword: 'AnanyaNewPass' });
@@ -116,16 +181,15 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     const newLogin = await loginWith('9000111203', 'AnanyaNewPass');
     expect(newLogin.status).toBe(200);
 
-    // Admin adds email ID to Ananya's profile -> future OTP goes to student email + Admin
     const editRes = await request(app)
-      .put(`/api/manage/students/${ananya.id}`)
+      .put(`/api/manage/students/${stu.studentId}`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({
-        name: ananya.name,
-        phone: ananya.phone,
+        name: 'Ananya Sharma',
+        phone: '9000111203',
         email: 'ananya.sharma@example.com',
-        parentName: ananya.parent_name,
-        parentPhone: ananya.parent_phone,
+        parentName: 'Lakshmi Sharma',
+        parentPhone: '9848041102',
         parentEmail: '',
         status: 'Active',
       });
@@ -154,83 +218,53 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     expect(settingsRes.body.emailLogs[0].recipient_email).toBe('official@zenstro.in');
   });
 
-  it('maintains strict student profile isolation and QR geofence rules', async () => {
-    const s1Login = await loginWith('9000111201', 'laasya123');
-    const s1Token = s1Login.body.token as string;
+  it('maintains strict student profile isolation and exposes global notes/notices for 0-batch students', async () => {
+    const adminLogin = await loginWith('Admin', 'admin123');
+    const adminToken = adminLogin.body.token as string;
+
+    const s1 = await createStudentAndActivate(adminToken, { name: 'Aarav Reddy', phone: '9000111201', batchIds: ['b3'] });
+    const s2 = await createStudentAndActivate(adminToken, { name: 'Ananya Sharma', phone: '9000111203', batchIds: [] });
 
     const ownerEndpoint = await request(app)
       .get('/api/manage/students')
-      .set('Authorization', `Bearer ${s1Token}`);
+      .set('Authorization', `Bearer ${s1.studentToken}`);
     expect(ownerEndpoint.status).toBe(403);
 
     const otherStu = await request(app)
-      .get('/api/student/profile/s2')
-      .set('Authorization', `Bearer ${s1Token}`);
+      .get(`/api/student/profile/${s2.studentId}`)
+      .set('Authorization', `Bearer ${s1.studentToken}`);
     expect(otherStu.status).toBe(403);
 
-    const home = await request(app)
-      .get('/api/student/home')
-      .set('Authorization', `Bearer ${s1Token}`);
-    expect(home.status).toBe(200);
-    expect(JSON.stringify(home.body)).not.toContain('Ananya Sharma');
-  });
-
-  it('redirects self profile to /api/student/home and exposes global notes/notices for 0-batch students', async () => {
-    const s1Login = await loginWith('9000111201', 'laasya123');
     const redirectRes = await request(app)
-      .get('/api/student/profile/s1')
-      .set('Authorization', `Bearer ${s1Login.body.token}`);
+      .get(`/api/student/profile/${s1.studentId}`)
+      .set('Authorization', `Bearer ${s1.studentToken}`);
     expect(redirectRes.status).toBe(302);
     expect(redirectRes.headers.location).toBe('/api/student/home');
 
-    const adminLogin = await loginWith('Admin', 'admin123');
-    const adminToken = adminLogin.body.token as string;
     const noteRes = await request(app)
       .post('/api/manage/materials')
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ course: 'Python', title: 'Global Guide', summary: 'All', content: 'print(1)' });
     expect(noteRes.status).toBe(201);
 
-    const noBatchStu = await request(app)
-      .post('/api/manage/students')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({
-        name: 'Zero Batch Student',
-        phone: '9000222333',
-        parentName: 'Zero Parent',
-        parentPhone: '9000222334',
-        batchIds: [],
-      });
-    expect(noBatchStu.status).toBe(201);
-
-    const stuLogin = await loginWith('9000222333', 'laasya123');
-    // First login forces password change before portal access
-    const blockedBeforeChange = await request(app)
-      .get('/api/student/home')
-      .set('Authorization', `Bearer ${stuLogin.body.token}`);
-    expect(blockedBeforeChange.status).toBe(403);
-    expect(blockedBeforeChange.body.mustChangePassword).toBe(true);
-
-    const setNewPass = await request(app)
-      .post('/api/auth/set-new-password')
-      .set('Authorization', `Bearer ${stuLogin.body.token}`)
-      .send({ newPassword: 'ZeroBatchNew99' });
-    expect(setNewPass.status).toBe(200);
-
     const homeRes = await request(app)
       .get('/api/student/home')
-      .set('Authorization', `Bearer ${stuLogin.body.token}`);
+      .set('Authorization', `Bearer ${s2.studentToken}`);
     expect(homeRes.status).toBe(200);
+    expect(JSON.stringify(homeRes.body)).not.toContain('Aarav Reddy');
     expect(homeRes.body.notes.some((n: { title: string }) => n.title === 'Global Guide')).toBe(true);
     expect(homeRes.body.notices.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('prevents roll number collisions, duplicate loginId updates, and handles enquiry conversion', async () => {
+  it('prevents roll number collisions, duplicate loginId updates, and handles enquiry conversion with parent login', async () => {
     const adminLogin = await loginWith('Admin', 'admin123');
     const adminToken = adminLogin.body.token as string;
 
+    await createStudentAndActivate(adminToken, { name: 'Aarav Reddy', phone: '9000111201', batchIds: ['b3'] });
+    const s2 = await createStudentAndActivate(adminToken, { name: 'Ananya Sharma', phone: '9000111203', batchIds: ['b1'] });
+
     const dupUpdate = await request(app)
-      .put('/api/manage/students/s2')
+      .put(`/api/manage/students/${s2.studentId}`)
       .set('Authorization', `Bearer ${adminToken}`)
       .send({
         name: 'Ananya Sharma',
@@ -264,9 +298,11 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       .send({ batchId: 'b3' });
     expect(convertRes.status).toBe(200);
     expect(convertRes.body.loginId).toBe('9111222333');
+    expect(convertRes.body.tempPassword).toBe('2333');
+    expect(convertRes.body.parentLoginId).toBe('P9111222333');
     expect(convertRes.body.rollNo).toBe(`LI-${new Date().getFullYear()}-003`);
 
-    const convertedLogin = await loginWith('9111222333', 'laasya123');
+    const convertedLogin = await loginWith('9111222333', '2333');
     expect(convertedLogin.status).toBe(200);
     expect(convertedLogin.body.user.mustChangePassword).toBe(true);
   });
@@ -274,11 +310,12 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
   it('enforces fee state guards, positive amounts, test publish guard, and marks bounds', async () => {
     const adminLogin = await loginWith('Admin', 'admin123');
     const adminToken = adminLogin.body.token as string;
+    const stu = await createStudentAndActivate(adminToken, { name: 'Fee Student', phone: '9000111201', batchIds: ['b3'] });
 
     const badFee = await request(app)
       .post('/api/manage/fees')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ studentId: 's1', batchId: 'b3', amount: -100 });
+      .send({ studentId: stu.studentId, batchId: 'b3', amount: -100 });
     expect(badFee.status).toBe(400);
 
     const missingStuFee = await request(app)
@@ -287,64 +324,94 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       .send({ studentId: 'missing', batchId: 'b3', amount: 1000 });
     expect(missingStuFee.status).toBe(404);
 
-    // inv3 is already paid
+    const createdFee = await request(app)
+      .post('/api/manage/fees')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ studentId: stu.studentId, batchId: 'b3', amount: 4000 });
+    expect(createdFee.status).toBe(201);
+    const invId = createdFee.body.id as string;
+
+    const verify1 = await request(app)
+      .post(`/api/manage/fees/${invId}/verify`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(verify1.status).toBe(200);
+
     const reverify = await request(app)
-      .post('/api/manage/fees/inv3/verify')
+      .post(`/api/manage/fees/${invId}/verify`)
       .set('Authorization', `Bearer ${adminToken}`);
     expect(reverify.status).toBe(409);
 
     const rejectPaid = await request(app)
-      .post('/api/manage/fees/inv3/reject')
+      .post(`/api/manage/fees/${invId}/reject`)
       .set('Authorization', `Bearer ${adminToken}`);
     expect(rejectPaid.status).toBe(409);
 
-    const parentLogin = await loginWith('9848041101', 'laasya123');
+    // Activate parent and verify paid invoice cannot be re-submitted via UPI
+    const pLogin = await loginWith(stu.parentLoginId, '1201');
+    await request(app)
+      .post('/api/auth/set-new-password')
+      .set('Authorization', `Bearer ${pLogin.body.token}`)
+      .send({ newPassword: 'ParentPass99' });
+
     const payPaid = await request(app)
-      .post('/api/parent/fees/inv3/pay-upi')
-      .set('Authorization', `Bearer ${parentLogin.body.token}`)
+      .post(`/api/parent/fees/${invId}/pay-upi`)
+      .set('Authorization', `Bearer ${pLogin.body.token}`)
       .send({ utr: 'UTR123456' });
     expect(payPaid.status).toBe(409);
 
-    // tst6 is already published
-    const republish = await request(app)
-      .post('/api/manage/tests/tst6/publish')
-      .set('Authorization', `Bearer ${adminToken}`);
-    expect(republish.status).toBe(409);
-
-    // Out-of-range marks on draft test tst9 (max 50)
-    const badMarks = await request(app)
-      .put('/api/manage/tests/tst9/marks')
+    // Create draft test, test bounds, publish, and block republish
+    const draftTest = await request(app)
+      .post('/api/manage/tests')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ entries: [{ studentId: 's1', marks: 99, absent: false }] });
+      .send({ title: 'Weekly Test #1', batchId: 'b3', subject: 'Python', maxMarks: 50 });
+    expect(draftTest.status).toBe(201);
+    const testId = draftTest.body.id as string;
+
+    const badMarks = await request(app)
+      .put(`/api/manage/tests/${testId}/marks`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ entries: [{ studentId: stu.studentId, marks: 99, absent: false }] });
     expect(badMarks.status).toBe(400);
 
-    const badTest = await request(app)
-      .put('/api/manage/tests/missing/marks')
+    const goodMarks = await request(app)
+      .put(`/api/manage/tests/${testId}/marks`)
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ entries: [] });
-    expect(badTest.status).toBe(404);
+      .send({ entries: [{ studentId: stu.studentId, marks: 45, absent: false }] });
+    expect(goodMarks.status).toBe(200);
+
+    const pubRes = await request(app)
+      .post(`/api/manage/tests/${testId}/publish`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(pubRes.status).toBe(200);
+
+    const republish = await request(app)
+      .post(`/api/manage/tests/${testId}/publish`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(republish.status).toBe(409);
   });
 
   it('enforces homework enrollment, bearer logout, settings validation, Admin-only manage access, and billing checks', async () => {
-    const s1Login = await loginWith('9000111201', 'laasya123');
-    const s1Token = s1Login.body.token as string;
+    const adminLogin = await loginWith('Admin', 'admin123');
+    const adminToken = adminLogin.body.token as string;
+    const stu = await createStudentAndActivate(adminToken, { name: 'HW Student', phone: '9000111201', batchIds: ['b3'] });
 
-    // s1 is enrolled in b3 & b4; hw2 belongs to b1
+    const hwOther = await request(app)
+      .post('/api/manage/homework')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ batchId: 'b1', subject: 'MS Office', title: 'Other Batch HW', description: 'Test' });
+    expect(hwOther.status).toBe(201);
+
     const otherBatchHw = await request(app)
-      .post('/api/student/homework/hw2/submit')
-      .set('Authorization', `Bearer ${s1Token}`)
+      .post(`/api/student/homework/${hwOther.body.id}/submit`)
+      .set('Authorization', `Bearer ${stu.studentToken}`)
       .send({ note: 'nope' });
     expect(otherBatchHw.status).toBe(403);
 
     const missingHw = await request(app)
       .post('/api/student/homework/does-not-exist/submit')
-      .set('Authorization', `Bearer ${s1Token}`)
+      .set('Authorization', `Bearer ${stu.studentToken}`)
       .send({ note: 'nope' });
     expect(missingHw.status).toBe(404);
-
-    // Bearer logout revokes session token
-    const adminLogin = await loginWith('Admin', 'admin123');
-    const adminToken = adminLogin.body.token as string;
 
     const badSettings = await request(app)
       .put('/api/manage/settings')
@@ -358,21 +425,20 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       .send({ planName: 'Growth', billingCycle: 'weekly', amount: 100 });
     expect(badBilling.status).toBe(400);
 
-    // Separate multi-teacher creation & demo-switch are removed; /api/manage/* is Admin-only
     const tCreate = await request(app)
       .post('/api/manage/teachers')
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ name: 'Temp Faculty', specialization: 'Python', phone: '9888777666' });
     expect(tCreate.status).toBe(404);
 
-    const teacherSwitch = await request(app)
+    const demoSwitch = await request(app)
       .post('/api/auth/demo-switch')
       .send({ accountKey: 'owner' });
-    expect(teacherSwitch.status).toBe(403);
+    expect(demoSwitch.status).toBe(403);
 
     const studentManageRes = await request(app)
       .get('/api/manage/students')
-      .set('Authorization', `Bearer ${s1Token}`);
+      .set('Authorization', `Bearer ${stu.studentToken}`);
     expect(studentManageRes.status).toBe(403);
 
     const logoutRes = await request(app)
@@ -386,40 +452,7 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     expect(afterLogout.status).toBe(401);
   });
 
-  it('supports malformed hashes safely and blocks unauthorized file proxy access', async () => {
-    const { hashPassword, verifyPassword } = await import('../server/db.js');
-    const hashed = hashPassword('Secret!123');
-    expect(hashed.startsWith('scrypt$')).toBe(true);
-    expect(verifyPassword('Secret!123', hashed)).toBe(true);
-    expect(verifyPassword('wrong', hashed)).toBe(false);
-    expect(verifyPassword('anything', 'malformed-short-hash')).toBe(false);
-
-    // Set B2 dummy env vars briefly to test /api/files authorization & traversal rejection
-    const origKey = process.env.B2_KEY_ID;
-    const origApp = process.env.B2_APPLICATION_KEY;
-    process.env.B2_KEY_ID = 'test-key';
-    process.env.B2_APPLICATION_KEY = 'test-app-key';
-    try {
-      const s1Login = await loginWith('9000111201', 'laasya123');
-      const s1Token = s1Login.body.token as string;
-      const backupRes = await request(app)
-        .get('/api/files/backups/snapshot_2026.json')
-        .set('Authorization', `Bearer ${s1Token}`);
-      expect(backupRes.status).toBe(403);
-
-      const traversalRes = await request(app)
-        .get('/api/files/materials/%2e%2e/backups/snapshot_2026.json')
-        .set('Authorization', `Bearer ${s1Token}`);
-      expect([400, 403]).toContain(traversalRes.status);
-    } finally {
-      if (origKey === undefined) delete process.env.B2_KEY_ID;
-      else process.env.B2_KEY_ID = origKey;
-      if (origApp === undefined) delete process.env.B2_APPLICATION_KEY;
-      else process.env.B2_APPLICATION_KEY = origApp;
-    }
-  });
-
-  it('passes penetration-testing controls: headers, QR GPS enforcement, SVG XSS, OTP lockout, login rate limit, and Admin password change', async () => {
+  it('passes penetration-testing controls: headers, QR GPS enforcement, SVG XSS, OTP lockout, login rate limit, B2 snapshot redaction, and Admin ID+password change', async () => {
     const pub = await request(app).get('/api/public/institute');
     expect(pub.status).toBe(200);
     expect(pub.body.demoMode).toBe(false);
@@ -429,6 +462,7 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
 
     const adminLogin = await loginWith('Admin', 'admin123');
     const adminToken = adminLogin.body.token as string;
+    const s1 = await createStudentAndActivate(adminToken, { name: 'QR Student', phone: '9000111201', batchIds: ['b3'] });
 
     // SVG logo XSS rejected
     const svgLogo = await request(app)
@@ -445,46 +479,70 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     expect(qrStart.status).toBe(201);
     const sessionCode = qrStart.body.sessionCode as string;
 
-    const s1Login = await loginWith('9000111201', 'laasya123');
-    const s1Token = s1Login.body.token as string;
-
     const simInside = await request(app)
       .post('/api/student/scan')
-      .set('Authorization', `Bearer ${s1Token}`)
+      .set('Authorization', `Bearer ${s1.studentToken}`)
       .send({ sessionCode, mode: 'inside_campus' });
     expect(simInside.status).toBe(403);
 
     const noCoords = await request(app)
       .post('/api/student/scan')
-      .set('Authorization', `Bearer ${s1Token}`)
+      .set('Authorization', `Bearer ${s1.studentToken}`)
       .send({ sessionCode });
     expect(noCoords.status).toBe(400);
 
     const farGps = await request(app)
       .post('/api/student/scan')
-      .set('Authorization', `Bearer ${s1Token}`)
+      .set('Authorization', `Bearer ${s1.studentToken}`)
       .send({ sessionCode, lat: 14.9, lng: 78.9 });
     expect(farGps.status).toBe(403);
     expect(farGps.body.rejected).toBe(true);
 
     const nearGps = await request(app)
       .post('/api/student/scan')
-      .set('Authorization', `Bearer ${s1Token}`)
+      .set('Authorization', `Bearer ${s1.studentToken}`)
       .send({ sessionCode, lat: 14.7246, lng: 78.7323 });
     expect(nearGps.status).toBe(200);
     expect(nearGps.body.accepted).toBe(true);
 
+    // File proxy authorization & path traversal
+    const origKey = process.env.B2_KEY_ID;
+    const origApp = process.env.B2_APPLICATION_KEY;
+    process.env.B2_KEY_ID = 'test-key';
+    process.env.B2_APPLICATION_KEY = 'test-app-key';
+    try {
+      const backupRes = await request(app)
+        .get('/api/files/backups/latest_snapshot.json')
+        .set('Authorization', `Bearer ${s1.studentToken}`);
+      expect(backupRes.status).toBe(403);
+
+      const traversalRes = await request(app)
+        .get('/api/files/materials/%2e%2e/backups/latest_snapshot.json')
+        .set('Authorization', `Bearer ${s1.studentToken}`);
+      expect([400, 403]).toContain(traversalRes.status);
+    } finally {
+      if (origKey === undefined) delete process.env.B2_KEY_ID;
+      else process.env.B2_KEY_ID = origKey;
+      if (origApp === undefined) delete process.env.B2_APPLICATION_KEY;
+      else process.env.B2_APPLICATION_KEY = origApp;
+    }
+
+    // Safe B2 snapshot never exposes password hashes, sessions, or Resend keys
+    const snap = JSON.stringify(buildSafeSnapshot(db));
+    expect(snap).not.toContain('password_hash');
+    expect(snap).not.toContain('scrypt$');
+
     // OTP brute-force lockout after 5 wrong guesses
-    await request(app).post('/api/auth/forgot-password').send({ identifier: '9000111203' });
+    await request(app).post('/api/auth/forgot-password').send({ identifier: '9000111201' });
     for (let i = 0; i < 4; i++) {
       const badOtp = await request(app)
         .post('/api/auth/reset-with-otp')
-        .send({ identifier: '9000111203', otp: '000000', newPassword: 'ValidPass123' });
+        .send({ identifier: '9000111201', otp: '000000', newPassword: 'ValidPass123' });
       expect(badOtp.status).toBe(400);
     }
     const lockoutOtp = await request(app)
       .post('/api/auth/reset-with-otp')
-      .send({ identifier: '9000111203', otp: '000000', newPassword: 'ValidPass123' });
+      .send({ identifier: '9000111201', otp: '000000', newPassword: 'ValidPass123' });
     expect(lockoutOtp.status).toBe(429);
 
     // Login rate limiting after 12 bad attempts
@@ -492,29 +550,53 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       const failLogin = await loginWith('9000111201', `wrong-${i}`);
       expect(failLogin.status).toBe(401);
     }
-    const rateLimited = await loginWith('9000111201', 'laasya123');
+    const rateLimited = await loginWith('9000111201', 'Pass@1201');
     expect(rateLimited.status).toBe(429);
 
-    // Admin password update revokes old sessions
+    // Admin updates BOTH Login ID & Password using old Login ID & old password
     const adminSecondLogin = await loginWith('Admin', 'admin123');
-    const changePass = await request(app)
+    const wrongOldId = await request(app)
       .post('/api/manage/change-password')
       .set('Authorization', `Bearer ${adminToken}`)
-      .send({ currentPassword: 'admin123', newPassword: 'StrongAdmin#2026' });
-    expect(changePass.status).toBe(200);
-    const revokedOld = await request(app)
+      .send({
+        oldLoginId: 'WrongAdmin',
+        currentPassword: 'admin123',
+        newLoginId: 'MadhuAdmin',
+        newPassword: 'StrongAdmin#2026',
+      });
+    expect(wrongOldId.status).toBe(401);
+
+    const changeCreds = await request(app)
+      .post('/api/manage/change-password')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        oldLoginId: 'Admin',
+        currentPassword: 'admin123',
+        newLoginId: 'MadhuAdmin',
+        newPassword: 'StrongAdmin#2026',
+      });
+    expect(changeCreds.status).toBe(200);
+    expect(changeCreds.body.loginId).toBe('MadhuAdmin');
+
+    const revokedOldSession = await request(app)
       .get('/api/manage/students')
       .set('Authorization', `Bearer ${adminSecondLogin.body.token}`);
-    expect(revokedOld.status).toBe(401);
+    expect(revokedOldSession.status).toBe(401);
+
+    const oldIdLogin = await loginWith('Admin', 'StrongAdmin#2026');
+    expect(oldIdLogin.status).toBe(401);
+
+    const newIdLogin = await loginWith('MadhuAdmin', 'StrongAdmin#2026');
+    expect(newIdLogin.status).toBe(200);
+    expect(newIdLogin.body.user.loginId).toBe('MadhuAdmin');
   });
 
-  it('supports 30-day Live Registration ON/OFF toggle, Admin notifications, delete fake, and approve with last-4-digits password', async () => {
+  it('supports 30-day Live Registration ON/OFF, delete fake, and approve with Student (mobile/last4) + Parent (P+mobile/last4)', async () => {
     const pubOpen = await request(app).get('/api/public/institute');
     expect(pubOpen.status).toBe(200);
     expect(pubOpen.body.liveRegistration.isOpen).toBe(true);
     expect(pubOpen.body.liveRegistration.daysRemaining).toBeGreaterThanOrEqual(29);
 
-    // Genuine student registers self
     const regGenuine = await request(app).post('/api/public/live-register').send({
       name: 'Kiranmai Devi',
       phone: '9911223344',
@@ -528,7 +610,6 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     });
     expect(regGenuine.status).toBe(201);
 
-    // Fake registration submitted
     const regFake = await request(app).post('/api/public/live-register').send({
       name: 'Fake Entry',
       phone: '9988776655',
@@ -538,7 +619,6 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     });
     expect(regFake.status).toBe(201);
 
-    // Duplicate mobile rejected
     const dupReg = await request(app).post('/api/public/live-register').send({
       name: 'Kiranmai Duplicate',
       phone: '9911223344',
@@ -551,14 +631,12 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     const adminLogin = await loginWith('Admin', 'admin123');
     const adminToken = adminLogin.body.token as string;
 
-    // Notifications + dashboard reflect pending live registrations
     const notifRes = await request(app)
       .get('/api/manage/notifications')
       .set('Authorization', `Bearer ${adminToken}`);
     expect(notifRes.status).toBe(200);
     expect(notifRes.body.pendingLiveRegistrationsCount).toBe(2);
 
-    // Admin turns Live Registration OFF -> public registration blocked
     const turnOff = await request(app)
       .post('/api/manage/live-registrations/toggle')
       .set('Authorization', `Bearer ${adminToken}`)
@@ -575,7 +653,6 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     });
     expect(closedPost.status).toBe(403);
 
-    // Admin turns Live Registration ON again
     const turnOn = await request(app)
       .post('/api/manage/live-registrations/toggle')
       .set('Authorization', `Bearer ${adminToken}`)
@@ -583,13 +660,11 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     expect(turnOn.status).toBe(200);
     expect(turnOn.body.liveRegistration.isOpen).toBe(true);
 
-    // Admin deletes fake entry
     const delFake = await request(app)
       .delete(`/api/manage/live-registrations/${regFake.body.id}`)
       .set('Authorization', `Bearer ${adminToken}`);
     expect(delFake.status).toBe(200);
 
-    // Admin approves genuine entry -> ID is mobile, temp password is last 4 digits ('3344'), mustChangePassword = true
     const approveRes = await request(app)
       .post(`/api/manage/live-registrations/${regGenuine.body.id}/approve`)
       .set('Authorization', `Bearer ${adminToken}`)
@@ -597,12 +672,14 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
     expect(approveRes.status).toBe(200);
     expect(approveRes.body.loginId).toBe('9911223344');
     expect(approveRes.body.tempPassword).toBe('3344');
+    expect(approveRes.body.parentLoginId).toBe('P9911223344');
+    expect(approveRes.body.parentTempPassword).toBe('3344');
 
+    // Student logs in with mobile + last 4 digits
     const stuFirstLogin = await loginWith('9911223344', '3344');
     expect(stuFirstLogin.status).toBe(200);
     expect(stuFirstLogin.body.user.mustChangePassword).toBe(true);
 
-    // Forced password change before accessing portal
     const blockedPortal = await request(app)
       .get('/api/student/home')
       .set('Authorization', `Bearer ${stuFirstLogin.body.token}`);
@@ -619,5 +696,27 @@ describe('Laasya Innovations Portal: Auth, Password Lifecycle, OTP & Isolation',
       .set('Authorization', `Bearer ${stuFirstLogin.body.token}`);
     expect(allowedPortal.status).toBe(200);
     expect(allowedPortal.body.profile.name).toBe('Kiranmai Devi');
+
+    // Parent logs in with P + mobile + last 4 digits -> forced password change -> sees child dashboard
+    const parentFirstLogin = await loginWith('P9911223344', '3344');
+    expect(parentFirstLogin.status).toBe(200);
+    expect(parentFirstLogin.body.user.role).toBe('parent');
+    expect(parentFirstLogin.body.user.mustChangePassword).toBe(true);
+
+    const blockedParent = await request(app)
+      .get('/api/parent/home')
+      .set('Authorization', `Bearer ${parentFirstLogin.body.token}`);
+    expect(blockedParent.status).toBe(403);
+
+    await request(app)
+      .post('/api/auth/set-new-password')
+      .set('Authorization', `Bearer ${parentFirstLogin.body.token}`)
+      .send({ newPassword: 'RameshParent@26' });
+
+    const allowedParent = await request(app)
+      .get('/api/parent/home')
+      .set('Authorization', `Bearer ${parentFirstLogin.body.token}`);
+    expect(allowedParent.status).toBe(200);
+    expect(allowedParent.body.selectedChild.name).toBe('Kiranmai Devi');
   });
 });

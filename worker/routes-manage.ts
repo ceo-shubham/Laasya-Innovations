@@ -19,7 +19,10 @@ import {
   getLiveRegistrationState,
   parseCookies,
   recordWhatsApp,
+  safeEqualString,
   sendResendEmail,
+  triggerB2AutoSync,
+  uploadSnapshotToB2,
   type Env,
   type SessionUser,
 } from './helpers';
@@ -283,6 +286,7 @@ export function registerManageRoutes(
     const updated = await db
       .prepare(`SELECT live_registration_enabled, live_registration_expires_at FROM institute_settings WHERE id = 1`)
       .first<{ live_registration_enabled?: number | null; live_registration_expires_at?: string | null }>();
+    triggerB2AutoSync(db, c.env, (p) => c.executionCtx.waitUntil(p));
     return c.json({ ok: true, liveRegistration: getLiveRegistrationState(updated) });
   });
 
@@ -297,8 +301,14 @@ export function registerManageRoutes(
     if (!/^\d{10}$/.test(mobile)) {
       return c.json({ error: 'Registration does not have a valid 10-digit mobile number.' }, 400);
     }
-    const dupUser = await db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).bind(mobile).first();
-    if (dupUser) return c.json({ error: `Mobile Login ID "${mobile}" already exists in Students/Users.` }, 409);
+    const parentLoginId = `P${mobile}`;
+    const dupUser = await db
+      .prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?) OR LOWER(login_id) = LOWER(?)`)
+      .bind(mobile, parentLoginId)
+      .first();
+    if (dupUser) {
+      return c.json({ error: `Mobile Login ID "${mobile}" or "${parentLoginId}" already exists in Students/Users.` }, 409);
+    }
 
     const body = (await c.req.json().catch(() => ({}))) as { batchIds?: unknown[]; generateInvoice?: boolean };
     const requestedBatchIds = Array.isArray(body.batchIds)
@@ -316,22 +326,15 @@ export function registerManageRoutes(
     const today = todayISO();
     const defaultTempPassword = mobile.slice(-4);
     const cleanEmail = String(reg.email || '').trim().toLowerCase();
+    const pName = String(reg.parent_name || '').trim() || `${String(reg.name).trim()} (Parent)`;
+    const pPhone = String(reg.parent_phone || '').trim() || mobile;
 
     await db
       .prepare(
         `INSERT INTO students (id, roll_no, name, phone, email, join_date, status, parent_name, parent_phone, parent_email)
          VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, '')`
       )
-      .bind(
-        studentId,
-        rollNo,
-        String(reg.name).trim(),
-        mobile,
-        cleanEmail,
-        today,
-        String(reg.parent_name || '').trim(),
-        String(reg.parent_phone || '').trim()
-      )
+      .bind(studentId, rollNo, String(reg.name).trim(), mobile, cleanEmail, today, pName, pPhone)
       .run();
 
     const generateInvoice = Boolean(body.generateInvoice);
@@ -349,20 +352,40 @@ export function registerManageRoutes(
       }
     }
 
+    const tempHash = hashPassword(defaultTempPassword);
     await db
       .prepare(
         `INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
          VALUES (?, ?, ?, ?, 1, 'student', ?, ?, ?)`
       )
-      .bind(uid('u'), mobile, cleanEmail, hashPassword(defaultTempPassword), String(reg.name).trim(), mobile, studentId)
+      .bind(uid('u'), mobile, cleanEmail, tempHash, String(reg.name).trim(), mobile, studentId)
       .run();
+
+    const parentUserId = uid('u');
+    await db
+      .prepare(
+        `INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
+         VALUES (?, ?, '', ?, 1, 'parent', ?, ?, ?)`
+      )
+      .bind(parentUserId, parentLoginId, tempHash, pName, pPhone, studentId)
+      .run();
+    await db.prepare(`INSERT OR IGNORE INTO parent_children (parent_user_id, student_id) VALUES (?, ?)`).bind(parentUserId, studentId).run();
 
     await db
       .prepare(`UPDATE live_registrations SET status = 'approved', approved_student_id = ?, reviewed_at = ? WHERE id = ?`)
       .bind(studentId, new Date().toISOString(), regId)
       .run();
 
-    return c.json({ ok: true, studentId, rollNo, loginId: mobile, tempPassword: defaultTempPassword });
+    triggerB2AutoSync(db, c.env, (p) => c.executionCtx.waitUntil(p));
+    return c.json({
+      ok: true,
+      studentId,
+      rollNo,
+      loginId: mobile,
+      tempPassword: defaultTempPassword,
+      parentLoginId,
+      parentTempPassword: defaultTempPassword,
+    });
   });
 
   app.delete('/api/manage/live-registrations/:id', async (c) => {
@@ -370,6 +393,7 @@ export function registerManageRoutes(
     const existing = await c.env.DB.prepare(`SELECT id FROM live_registrations WHERE id = ?`).bind(regId).first();
     if (!existing) return c.json({ error: 'Live registration entry not found.' }, 404);
     await c.env.DB.prepare(`DELETE FROM live_registrations WHERE id = ?`).bind(regId).run();
+    triggerB2AutoSync(c.env.DB, c.env, (p) => c.executionCtx.waitUntil(p));
     return c.json({ ok: true });
   });
 
@@ -742,6 +766,10 @@ export function registerManageRoutes(
         .prepare(`SELECT id, login_id, must_change_password FROM users WHERE linked_student_id = ? AND role = 'student'`)
         .bind(sid)
         .first<{ id: string; login_id: string; must_change_password: number }>();
+      const parentRow = await db
+        .prepare(`SELECT login_id, must_change_password FROM users WHERE linked_student_id = ? AND role = 'parent'`)
+        .bind(sid)
+        .first<{ login_id: string; must_change_password: number }>();
 
       const activeOtp = userRow
         ? await db
@@ -753,9 +781,12 @@ export function registerManageRoutes(
             .first()
         : null;
 
+      const stuLoginId = userRow?.login_id || normalizeLoginId(String(s.phone || ''));
       enriched.push({
         ...s,
-        loginId: userRow?.login_id || normalizeLoginId(String(s.phone || '')),
+        loginId: stuLoginId,
+        parentLoginId: parentRow?.login_id || (stuLoginId ? `P${stuLoginId}` : ''),
+        parentMustChangePassword: Boolean(parentRow?.must_change_password),
         mustChangePassword: Boolean(userRow?.must_change_password),
         activeOtp: activeOtp || null,
         batches: myBatches.map((b) => ({
@@ -781,7 +812,11 @@ export function registerManageRoutes(
     const loginId = normalizeLoginId(String(body.phone));
     if (!loginId) return c.json({ error: 'Valid student mobile number is required as Login ID.' }, 400);
 
-    const existingUser = await db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).bind(loginId).first();
+    const parentLoginId = `P${loginId}`;
+    const existingUser = await db
+      .prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?) OR LOWER(login_id) = LOWER(?)`)
+      .bind(loginId, parentLoginId)
+      .first();
     if (existingUser) return c.json({ error: `A student/user with mobile Login ID "${loginId}" already exists.` }, 409);
 
     const rollNo = await nextRollNo(db);
@@ -789,7 +824,9 @@ export function registerManageRoutes(
     const studentEmail = String(body.email || '').trim().toLowerCase();
     const pEmail = String(body.parentEmail || '').trim().toLowerCase();
     const today = todayISO();
-    const assignedPass = String(body.initialPassword || '').trim() || 'laasya123';
+    const digitsOnly = loginId.replace(/\D/g, '');
+    const defaultLast4 = digitsOnly.length >= 4 ? digitsOnly.slice(-4) : '1234';
+    const assignedPass = String(body.initialPassword || '').trim() || defaultLast4;
 
     await db
       .prepare(
@@ -822,7 +859,28 @@ export function registerManageRoutes(
       .bind(uid('u'), loginId, studentEmail, hashPassword(assignedPass), String(body.name).trim(), String(body.phone).trim(), id)
       .run();
 
-    return c.json({ id, rollNo, loginId }, 201);
+    const parentUserId = uid('u');
+    await db
+      .prepare(
+        `INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id)
+         VALUES (?, ?, ?, ?, 1, 'parent', ?, ?, ?)`
+      )
+      .bind(parentUserId, parentLoginId, pEmail, hashPassword(defaultLast4), String(body.parentName).trim(), String(body.parentPhone).trim(), id)
+      .run();
+    await db.prepare(`INSERT OR IGNORE INTO parent_children (parent_user_id, student_id) VALUES (?, ?)`).bind(parentUserId, id).run();
+
+    triggerB2AutoSync(db, c.env, (p) => c.executionCtx.waitUntil(p));
+    return c.json(
+      {
+        id,
+        rollNo,
+        loginId,
+        tempPassword: assignedPass,
+        parentLoginId,
+        parentTempPassword: defaultLast4,
+      },
+      201
+    );
   });
 
   app.put('/api/manage/students/:id', async (c) => {
@@ -838,9 +896,14 @@ export function registerManageRoutes(
       return c.json({ error: 'Student name and mobile number are required.' }, 400);
     }
     const loginId = normalizeLoginId(cleanPhone);
+    const parentLoginId = loginId ? `P${loginId}` : '';
     if (loginId) {
       const stuUser = await db
         .prepare(`SELECT id FROM users WHERE linked_student_id = ? AND role = 'student'`)
+        .bind(stuId)
+        .first<{ id: string }>();
+      const parentUser = await db
+        .prepare(`SELECT id FROM users WHERE linked_student_id = ? AND role = 'parent'`)
         .bind(stuId)
         .first<{ id: string }>();
       const conflict = await db
@@ -849,6 +912,13 @@ export function registerManageRoutes(
         .first<{ id: string }>();
       if (conflict && conflict.id !== stuUser?.id) {
         return c.json({ error: `Another account already uses mobile Login ID "${loginId}".` }, 409);
+      }
+      const pConflict = await db
+        .prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`)
+        .bind(parentLoginId)
+        .first<{ id: string }>();
+      if (pConflict && pConflict.id !== parentUser?.id) {
+        return c.json({ error: `Another account already uses parent Login ID "${parentLoginId}".` }, 409);
       }
     }
 
@@ -874,6 +944,10 @@ export function registerManageRoutes(
         .prepare(`UPDATE users SET login_id = ?, email = ?, name = ?, phone = ? WHERE linked_student_id = ? AND role = 'student'`)
         .bind(loginId, cleanEmail, cleanName, cleanPhone, stuId)
         .run();
+      await db
+        .prepare(`UPDATE users SET login_id = ?, name = ?, phone = ? WHERE linked_student_id = ? AND role = 'parent'`)
+        .bind(parentLoginId, String(body.parentName || '').trim() || cleanName, String(body.parentPhone || '').trim() || cleanPhone, stuId)
+        .run();
     }
 
     if (Array.isArray(body.batchIds)) {
@@ -882,21 +956,26 @@ export function registerManageRoutes(
         await db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).bind(stuId, String(bid)).run();
       }
     }
+    triggerB2AutoSync(db, c.env, (p) => c.executionCtx.waitUntil(p));
     return c.json({ ok: true });
   });
 
   app.post('/api/manage/students/:id/reset-password', async (c) => {
     const db = c.env.DB;
     const stuId = c.req.param('id');
-    const body = (await c.req.json().catch(() => ({}))) as { tempPassword?: string; requireChange?: boolean };
-    const tempPassword = String(body.tempPassword || '').trim() || 'Temp@1234';
+    const body = (await c.req.json().catch(() => ({}))) as { target?: string; tempPassword?: string; requireChange?: boolean };
+    const targetRole = body.target === 'parent' ? 'parent' : 'student';
     const allowNewPassword = body.requireChange !== false;
 
     const userRow = await db
-      .prepare(`SELECT id, login_id FROM users WHERE linked_student_id = ? AND role = 'student'`)
-      .bind(stuId)
+      .prepare(`SELECT id, login_id FROM users WHERE linked_student_id = ? AND role = ?`)
+      .bind(stuId, targetRole)
       .first<{ id: string; login_id: string }>();
-    if (!userRow) return c.json({ error: 'Student login account not found.' }, 404);
+    if (!userRow) return c.json({ error: `${targetRole === 'parent' ? 'Parent' : 'Student'} login account not found.` }, 404);
+
+    const digits = userRow.login_id.replace(/\D/g, '');
+    const defaultLast4 = digits.length >= 4 ? digits.slice(-4) : '1234';
+    const tempPassword = String(body.tempPassword || '').trim() || defaultLast4;
 
     await db
       .prepare(`UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?`)
@@ -1396,8 +1475,12 @@ export function registerManageRoutes(
       : await db.prepare(`SELECT id FROM batches WHERE status = 'Active' ORDER BY start_time ASC LIMIT 1`).first<{ id: string }>();
     if (!batch) return c.json({ error: 'Valid batchId is required to enroll this enquiry.' }, 400);
     const loginId = normalizeLoginId(enq.phone);
+    const parentLoginId = loginId ? `P${loginId}` : '';
     if (loginId) {
-      const existingUser = await db.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`).bind(loginId).first();
+      const existingUser = await db
+        .prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?) OR LOWER(login_id) = LOWER(?)`)
+        .bind(loginId, parentLoginId)
+        .first();
       if (existingUser) {
         return c.json({ error: `A student/user with mobile Login ID "${loginId}" already exists.` }, 409);
       }
@@ -1405,19 +1488,29 @@ export function registerManageRoutes(
     const rollNo = await nextRollNo(db);
     const stuId = uid('stu');
     const sEmail = (enq.email || '').trim().toLowerCase();
+    const digitsOnly = loginId.replace(/\D/g, '');
+    const defaultLast4 = digitsOnly.length >= 4 ? digitsOnly.slice(-4) : '1234';
     await db
       .prepare(`INSERT INTO students (id, roll_no, name, phone, email, join_date, status, parent_name, parent_phone, parent_email) VALUES (?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)`)
       .bind(stuId, rollNo, enq.name, enq.phone, sEmail, todayISO(), `${enq.name} (Guardian)`, enq.phone, '')
       .run();
     await db.prepare(`INSERT OR IGNORE INTO student_batches (student_id, batch_id) VALUES (?, ?)`).bind(stuId, batch.id).run();
     if (loginId) {
+      const tempHash = hashPassword(defaultLast4);
       await db
         .prepare(`INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id) VALUES (?, ?, ?, ?, 1, 'student', ?, ?, ?)`)
-        .bind(uid('u'), loginId, sEmail, hashPassword('laasya123'), enq.name.trim(), enq.phone.trim(), stuId)
+        .bind(uid('u'), loginId, sEmail, tempHash, enq.name.trim(), enq.phone.trim(), stuId)
         .run();
+      const parentUserId = uid('u');
+      await db
+        .prepare(`INSERT INTO users (id, login_id, email, password_hash, must_change_password, role, name, phone, linked_student_id) VALUES (?, ?, '', ?, 1, 'parent', ?, ?, ?)`)
+        .bind(parentUserId, parentLoginId, tempHash, `${enq.name.trim()} (Parent)`, enq.phone.trim(), stuId)
+        .run();
+      await db.prepare(`INSERT OR IGNORE INTO parent_children (parent_user_id, student_id) VALUES (?, ?)`).bind(parentUserId, stuId).run();
     }
     await db.prepare(`UPDATE enquiries SET status = 'Enrolled' WHERE id = ?`).bind(enq.id).run();
-    return c.json({ ok: true, studentId: stuId, rollNo, loginId: loginId || undefined });
+    triggerB2AutoSync(db, c.env, (p) => c.executionCtx.waitUntil(p));
+    return c.json({ ok: true, studentId: stuId, rollNo, loginId: loginId || undefined, tempPassword: defaultLast4, parentLoginId: parentLoginId || undefined });
   });
 
   // Reports
@@ -1578,20 +1671,43 @@ export function registerManageRoutes(
 
   app.post('/api/manage/change-password', async (c) => {
     const user = c.get('user')!;
-    const body = (await c.req.json().catch(() => ({}))) as { currentPassword?: string; newPassword?: string };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      oldLoginId?: string;
+      newLoginId?: string;
+      currentPassword?: string;
+      newPassword?: string;
+    };
+    const oldLoginId = String(body.oldLoginId ?? '').trim();
+    const newLoginIdRaw = String(body.newLoginId ?? '').trim();
     const currentPassword = String(body.currentPassword ?? '');
     const newPassword = String(body.newPassword ?? '');
     if (!currentPassword || newPassword.length < 6) {
       return c.json({ error: 'Current password and a new password (min 6 chars) are required.' }, 400);
     }
-    const userRow = await c.env.DB.prepare(`SELECT id, password_hash FROM users WHERE id = ?`)
+    const userRow = await c.env.DB.prepare(`SELECT id, login_id, password_hash FROM users WHERE id = ?`)
       .bind(user.id)
-      .first<{ id: string; password_hash: string }>();
-    if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+      .first<{ id: string; login_id: string; password_hash: string }>();
+    if (!userRow) return c.json({ error: 'Admin account not found.' }, 404);
+    if (oldLoginId && !safeEqualString(userRow.login_id.toLowerCase(), oldLoginId.toLowerCase())) {
+      return c.json({ error: 'Current Login ID is incorrect.' }, 401);
+    }
+    if (!verifyPassword(currentPassword, userRow.password_hash)) {
       return c.json({ error: 'Current password is incorrect.' }, 401);
     }
-    await c.env.DB.prepare(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`)
-      .bind(hashPassword(newPassword), user.id)
+
+    const finalLoginId = newLoginIdRaw || userRow.login_id;
+    if (finalLoginId.length < 3 || finalLoginId.length > 40 || !/^[a-zA-Z0-9._@-]+$/.test(finalLoginId)) {
+      return c.json({ error: 'New Login ID must be 3-40 characters (letters, numbers, . _ @ -).' }, 400);
+    }
+    const conflict = await c.env.DB.prepare(`SELECT id FROM users WHERE LOWER(login_id) = LOWER(?)`)
+      .bind(finalLoginId)
+      .first<{ id: string }>();
+    if (conflict && conflict.id !== userRow.id) {
+      return c.json({ error: `Login ID "${finalLoginId}" is already in use.` }, 409);
+    }
+
+    await c.env.DB.prepare(`UPDATE users SET login_id = ?, password_hash = ?, must_change_password = 0 WHERE id = ?`)
+      .bind(finalLoginId, hashPassword(newPassword), user.id)
       .run();
     const authHeader = c.req.header('Authorization') || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -1600,7 +1716,12 @@ export function registerManageRoutes(
     if (currentToken) {
       await c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ? AND token != ?`).bind(user.id, currentToken).run();
     }
-    return c.json({ ok: true, message: 'Admin password updated successfully.' });
+    triggerB2AutoSync(c.env.DB, c.env, (p) => c.executionCtx.waitUntil(p));
+    return c.json({
+      ok: true,
+      loginId: finalLoginId,
+      message: `Admin credentials updated (Login ID: ${finalLoginId}).`,
+    });
   });
 
   app.post('/api/manage/settings/test-email', async (c) => {
@@ -1630,19 +1751,10 @@ export function registerManageRoutes(
   app.post('/api/manage/storage/backup', async (c) => {
     const b2 = getB2Config(c.env);
     if (!b2) return c.json({ ok: false, error: 'Backblaze B2 credentials not configured' }, 400);
-    const db = c.env.DB;
-    const snapshot = {
-      exportedAt: new Date().toISOString(),
-      batches: (await db.prepare(`SELECT * FROM batches`).all()).results,
-      students: (await db.prepare(`SELECT * FROM students`).all()).results,
-      fee_invoices: (await db.prepare(`SELECT * FROM fee_invoices`).all()).results,
-      tests: (await db.prepare(`SELECT * FROM tests`).all()).results,
-      enquiries: (await db.prepare(`SELECT * FROM enquiries`).all()).results,
-    };
-    const bytes = new TextEncoder().encode(JSON.stringify(snapshot, null, 2));
     const fileName = `backups/snapshot_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
     try {
-      const uploaded = await uploadToB2(b2, { fileName, contentType: 'application/json', bytes });
+      const uploaded = await uploadSnapshotToB2(c.env.DB, b2, fileName);
+      await uploadSnapshotToB2(c.env.DB, b2, 'backups/latest_snapshot.json');
       return c.json({ ok: true, ...uploaded });
     } catch (err) {
       return c.json({ ok: false, error: err instanceof Error ? err.message : 'B2 backup error' }, 500);

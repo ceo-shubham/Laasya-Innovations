@@ -329,7 +329,7 @@ function AppRoutes() {
                 <Route path="/manage/holidays" element={<OwnerHolidays />} />
                 <Route
                   path="/manage/settings"
-                  element={<OwnerSettings onBrandingUpdated={loadInstitute} />}
+                  element={<OwnerSettings onBrandingUpdated={loadInstitute} onAuthUpdated={loadAuth} />}
                 />
                 <Route path="/manage/billing" element={<OwnerBilling />} />
                 <Route path="/demo/whatsapp" element={<OwnerWhatsApp />} />

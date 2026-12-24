@@ -177,16 +177,20 @@ export function LiveRegisterPage() {
               <p className="mx-auto mt-2 max-w-lg text-sm text-gray-600">{submitted.message}</p>
               <div className="mx-auto mt-4 max-w-md rounded-md border border-gray-200 bg-gray-50 p-3 text-left text-xs text-gray-700">
                 <p>
-                  <span className="font-semibold">Your Login ID (after approval):</span>{' '}
+                  <span className="font-semibold">Student Login ID (after approval):</span>{' '}
                   <span className="font-mono">{submitted.loginId}</span>
                 </p>
                 <p className="mt-1">
-                  <span className="font-semibold">Initial Temporary Password:</span>{' '}
-                  <span className="font-mono">{submitted.loginId.slice(-4)}</span> (last 4 digits of your
+                  <span className="font-semibold">Parent Login ID (after approval):</span>{' '}
+                  <span className="font-mono">P{submitted.loginId}</span>
+                </p>
+                <p className="mt-1">
+                  <span className="font-semibold">Initial Temporary Password (both):</span>{' '}
+                  <span className="font-mono">{submitted.loginId.slice(-4)}</span> (last 4 digits of student
                   mobile number)
                 </p>
                 <p className="mt-1 text-gray-500">
-                  On your first sign-in after Admin approval, you will be asked to create a personal password.
+                  Both student and parent will set their own personal password on first sign-in.
                 </p>
               </div>
               <div className="mt-6 flex justify-center gap-3">
@@ -198,11 +202,13 @@ export function LiveRegisterPage() {
           ) : (
             <form onSubmit={handleSubmit} className="mt-6 space-y-5">
               <div className="rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
-                <p className="font-semibold text-slate-900">How your login works after Admin approval:</p>
+                <p className="font-semibold text-slate-900">How student &amp; parent logins work after Admin approval:</p>
                 <p className="mt-0.5">
-                  Your 10-digit student mobile number will be your <span className="font-semibold">Login ID</span>, and
-                  the <span className="font-semibold">last 4 digits</span> of your mobile number will be your initial
-                  temporary password. You will set your own password on first login.
+                  Student Login ID is your 10-digit mobile number (e.g. <span className="font-mono">9876543210</span>).
+                  Parent Login ID is capital <span className="font-mono">P</span> + student mobile (e.g.{' '}
+                  <span className="font-mono">P9876543210</span>). Temporary password for both is the{' '}
+                  <span className="font-semibold">last 4 digits</span> of the student mobile, and both set their own
+                  password on first login.
                 </p>
               </div>
 

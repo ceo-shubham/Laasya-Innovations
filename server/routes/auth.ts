@@ -13,6 +13,7 @@ import {
   resetRateLimit,
   safeEqualString,
   sendResendEmail,
+  triggerB2AutoSync,
   uid,
   type AuthedRequest,
 } from '../helpers.js';
@@ -229,6 +230,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
       loginId: mobile,
       message: 'Registration submitted! Once Admin verifies and approves your profile, sign in with your mobile number and the last 4 digits of your mobile as temporary password.',
     });
+    triggerB2AutoSync(db);
   });
 
   router.get('/manifest.webmanifest', (_req, res) => {
