@@ -1871,29 +1871,4 @@ export function registerManageRoutes(
       .run();
     return c.json({ ok: true });
   });
-
-  app.get('/api/manage/billing', async (c) => {
-    const settings = await c.env.DB.prepare(`SELECT active_plan, billing_cycle FROM institute_settings WHERE id = 1`).first();
-    const invoices = (await c.env.DB.prepare(`SELECT * FROM billing_invoices ORDER BY created_at DESC`).all()).results;
-    return c.json({ settings, invoices });
-  });
-
-  app.post('/api/manage/billing/checkout', async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const parsedAmount = Number(body.amount);
-    const cycle = String(body.billingCycle || 'monthly');
-    if (!body.planName || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      return c.json({ error: 'planName and a positive amount are required' }, 400);
-    }
-    if (cycle !== 'monthly' && cycle !== 'annual') {
-      return c.json({ error: 'billingCycle must be monthly or annual' }, 400);
-    }
-    const txRef = `PAY-LAASYA-${Date.now().toString().slice(-6)}`;
-    const id = uid('bill');
-    await c.env.DB.prepare(`INSERT INTO billing_invoices (id, plan_name, billing_cycle, amount, payment_method, transaction_ref, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'Paid', ?)`)
-      .bind(id, String(body.planName), cycle, Math.round(parsedAmount), String(body.paymentMethod || 'UPI'), txRef, new Date().toISOString())
-      .run();
-    await c.env.DB.prepare(`UPDATE institute_settings SET active_plan = ?, billing_cycle = ? WHERE id = 1`).bind(String(body.planName), cycle).run();
-    return c.json({ id, transactionRef: txRef, activePlan: body.planName }, 201);
-  });
 }

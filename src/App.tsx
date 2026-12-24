@@ -32,7 +32,6 @@ import { OwnerEnquiries } from './pages/owner/OwnerEnquiries';
 import { OwnerReports } from './pages/owner/OwnerReports';
 import { OwnerHolidays } from './pages/owner/OwnerOperations';
 import { OwnerSettings, OwnerWhatsApp } from './pages/owner/OwnerSettings';
-import { OwnerBilling } from './pages/owner/OwnerBilling';
 import { StudentPortal } from './pages/portal/StudentPortal';
 import { ParentPortal } from './pages/portal/ParentPortal';
 
@@ -331,7 +330,6 @@ function AppRoutes() {
                   path="/manage/settings"
                   element={<OwnerSettings onBrandingUpdated={loadInstitute} onAuthUpdated={loadAuth} />}
                 />
-                <Route path="/manage/billing" element={<OwnerBilling />} />
                 <Route path="/demo/whatsapp" element={<OwnerWhatsApp />} />
                 <Route path="*" element={<Navigate to="/manage" replace />} />
               </Routes>

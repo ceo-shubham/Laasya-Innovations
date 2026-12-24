@@ -16,7 +16,6 @@ import {
   TrendingUp,
   CalendarOff,
   Settings,
-  CreditCard,
   Menu,
   X,
   LogOut,
@@ -275,7 +274,6 @@ export function AppShell({
       items: [
         { to: '/demo/whatsapp', label: 'WhatsApp logs', icon: MessageSquare },
         { to: '/manage/settings', label: 'Settings', icon: Settings },
-        { to: '/manage/billing', label: 'Plan & billing', icon: CreditCard },
       ],
     },
   ];

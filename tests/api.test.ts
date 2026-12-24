@@ -423,7 +423,7 @@ describe('Laasya Innovations Portal: Production Seed, Auth, Security & Live Regi
       .post('/api/manage/billing/checkout')
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ planName: 'Growth', billingCycle: 'weekly', amount: 100 });
-    expect(badBilling.status).toBe(400);
+    expect(badBilling.status).toBe(404);
 
     const tCreate = await request(app)
       .post('/api/manage/teachers')

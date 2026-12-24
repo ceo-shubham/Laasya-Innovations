@@ -2093,40 +2093,5 @@ export function createManageRouter(db: DatabaseSync): Router {
     res.json({ ok: true });
   });
 
-  // 16. Plan & Billing
-  router.get('/billing', (_req, res) => {
-    const settings = db
-      .prepare(`SELECT active_plan, billing_cycle FROM institute_settings WHERE id = 1`)
-      .get();
-    const invoices = db.prepare(`SELECT * FROM billing_invoices ORDER BY created_at DESC`).all();
-    res.json({ settings, invoices });
-  });
-
-  router.post('/billing/checkout', (req, res) => {
-    const { planName, billingCycle, amount, paymentMethod } = req.body ?? {};
-    const parsedAmount = Number(amount);
-    const cycle = billingCycle || 'monthly';
-    if (!planName || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      res.status(400).json({ error: 'planName and a positive amount are required' });
-      return;
-    }
-    if (cycle !== 'monthly' && cycle !== 'annual') {
-      res.status(400).json({ error: 'billingCycle must be monthly or annual' });
-      return;
-    }
-    const txRef = `PAY-LAASYA-${Date.now().toString().slice(-6)}`;
-    const id = uid('bill');
-    db.prepare(
-      `INSERT INTO billing_invoices (id, plan_name, billing_cycle, amount, payment_method, transaction_ref, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'Paid', ?)`
-    ).run(id, String(planName), cycle, Math.round(parsedAmount), String(paymentMethod || 'UPI'), txRef, new Date().toISOString());
-
-    db.prepare(`UPDATE institute_settings SET active_plan = ?, billing_cycle = ? WHERE id = 1`).run(
-      String(planName),
-      cycle
-    );
-    res.status(201).json({ id, transactionRef: txRef, activePlan: planName });
-  });
-
   return router;
 }
